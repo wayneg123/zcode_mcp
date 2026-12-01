@@ -13,7 +13,7 @@ zcode-mcp 是一个 MCP server(仓库: https://github.com/TechYan/zcode_mcp),把
 | `zcode_check` | 健康检查(二进制/凭据/模型列表) |
 | `zcode_sessions` | 列出可续接的历史会话 |
 
-另有命令行 `zc`(setup.sh 默认装到 `~/.local/bin`),同一套凭据/白名单/环境变量:`zc "任务"`、`zc --mode plan -m GLM-5.4 -r max "..."`、`git diff | zc "review:" -`、`zc -c "追问"`、`zc --json -q "..."`。MCP 与 `zc` 怎么选见 `references/usage.md`。
+另有命令行 `zc`(setup.sh 默认装到 `~/.local/bin`),同一套凭据/白名单/环境变量:`zc "任务"`、`zc --mode plan -m GLM-5.4 -r max "..."`、`git diff | zc "review:" -`、`zc -c "追问"`、`zc --json -q "..."`。MCP 与 `zc` 怎么选见 `references/usage.md`;agent 调用 `zc` 的完整做法(另一个 skill)在仓库的 `skills/zc/SKILL.md`。
 
 ## 什么时候做什么
 

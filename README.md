@@ -47,6 +47,7 @@ zcode 没有官方 `mcp serve`,CLI `-p` 无头模式又无法指定模型;本项
 - **零额外登录**——直接复用 ZCode 桌面版凭据(`~/.zcode/v2/credentials.json`);兼容旧版 `enc:v1` 与 4.x 的钥匙串加密 `enc:v2:os`(首次用到时 macOS 会弹窗请求授权),只在模型请求时按需解密
 - **环境自动适配**——自动导出 macOS 系统根证书解决 api.z.ai 新证书链、自动透传系统代理、自动为 zcode 0.17+ 选用 Node ≥ 24 运行时(便携版,不动系统)
 - **Skill 一键部署**——附带 zcode skill(部署/使用/排障指南 + 幂等 setup 脚本)
+- **给 agent 用的 `zc` skill**——`skills/zc/` 教 Claude Code / Codex 等 agent 用 `zc` 委派任务:模式与模型怎么选、提示词怎么写、怎样后台和并行、结果怎么核实
 - **输入边界校验**——所有 MCP 参数(session_id/cwd/mode/reasoning)在进入协议层前经白名单校验;可选 `ZCODE_MCP_ALLOWED_ROOTS` 把 cwd 限制在指定目录内
 
 ## 🛠️ 工具一览
@@ -143,6 +144,15 @@ zc models / zc sessions / zc check
 - 退出码:`0` 成功,`1` 任务失败或出错,`2` 用法错误,`130` 被 Ctrl-C 中断(会先让 zcode 停下当前回合再退出)
 - zcode 0.17+ 的子进程需要 Node ≥ 24:当前 node 不够新时,与 server 一样自动改用 `~/.zcode-mcp/runtime/` 或 `ZCODE_NODE_BIN`
 - 完整参数见 `zc --help`;MCP 与 `zc` 各自适合什么场景,见 `skill/references/usage.md`「MCP 还是 zc?」
+
+**让 agent 学会用 `zc`**:仓库里的 `skills/zc/` 是一个 skill,讲清楚 agent 调 `zc` 的完整做法(标准调用形式、plan/yolo 的选择、自包含提示词、后台与并行、`--json` 结果解析、事后核实、常见报错)。把它链接到客户端的 skills 目录就能生效:
+
+```bash
+ln -s "$PWD/skills/zc" ~/.claude/skills/zc     # Claude Code
+ln -s "$PWD/skills/zc" ~/.codex/skills/zc      # Codex
+```
+
+之后在对话里说"交给 zcode 做""用 zc 跑一下""让 GLM 在后台改"之类的话,agent 就会按这个 skill 调用 `zc`。
 
 ## 🎯 使用示例
 

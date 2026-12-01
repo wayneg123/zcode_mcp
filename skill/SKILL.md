@@ -13,11 +13,13 @@ zcode-mcp 是一个 MCP server(仓库: https://github.com/TechYan/zcode_mcp),把
 | `zcode_check` | 健康检查(二进制/凭据/模型列表) |
 | `zcode_sessions` | 列出可续接的历史会话 |
 
+另有命令行 `zc`(setup.sh 默认装到 `~/.local/bin`),同一套凭据/白名单/环境变量:`zc "任务"`、`zc --mode plan -m GLM-5.4 -r max "..."`、`git diff | zc "review:" -`、`zc -c "追问"`、`zc --json -q "..."`。MCP 与 `zc` 怎么选见 `references/usage.md`。
+
 ## 什么时候做什么
 
 1. **首次部署/注册**(用户说"装一下/在 Codex 里能用 zcode"):
-   运行 `bash <skill-dir>/scripts/setup.sh` —— 幂等完成:克隆/构建、Node≥24 运行时保障、注册 Codex/Claude Code。详见脚本输出。
-2. **验证是否可用**:让客户端调 `zcode_check`,期望 `status: ok` 且 `models:` 非空;或在本地跑 `node scripts/e2e.mjs`(仓库目录)。
+   运行 `bash <skill-dir>/scripts/setup.sh` —— 幂等完成:克隆/构建、Node≥24 运行时保障、注册 Codex/Claude Code、安装 `zc` 命令(`--no-cli` 跳过)。详见脚本输出。
+2. **验证是否可用**:让客户端调 `zcode_check`(或终端跑 `zc check`),期望 `status: ok` 且 `models:` 非空;或在本地跑 `node scripts/e2e.mjs`(仓库目录)。
 3. **使用模式/委派最佳实践**:读 `references/usage.md`。
 4. **报错排查**(zcode_run 失败、check 报错、app-server 起不来):读 `references/troubleshooting.md`,按症状表处理。
 

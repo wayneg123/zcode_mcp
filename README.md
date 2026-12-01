@@ -77,7 +77,7 @@ zcode 没有官方 `mcp serve`,CLI `-p` 无头模式又无法指定模型;本项
 
 ```bash
 git clone https://github.com/TechYan/zcode_mcp.git
-bash zcode_mcp/skill/scripts/setup.sh          # 构建 + Node24 运行时 + 注册 Codex/Claude Code
+bash zcode_mcp/skill/scripts/setup.sh          # 构建 + Node24 运行时 + 注册 Codex/Claude Code + 安装 zc 命令
 ```
 
 装完还能把 `zcode_mcp/skill/` 复制到 `~/.zcode/skills/zcode-mcp/`,以后在 zcode 里说"部署/排障 zcode-mcp"即可触发。
@@ -128,7 +128,7 @@ claude mcp add zcode -- node <repo>/dist/index.js
 不经过 MCP、直接在终端或脚本里调用 zcode。与 MCP server 共用同一套凭据处理、cwd 白名单和环境变量(见「配置参考」)。
 
 ```bash
-npm install && npm run build && npm link     # 得到 zc 命令(也可自写包装脚本 exec node <repo>/dist/cli.js)
+bash skill/scripts/setup.sh                  # 会把 zc 装到 ~/.local/bin(或 $ZC_BIN_DIR);也可 npm link
 
 zc "给 utils.py 补单测并跑 pytest"                     # 在当前目录执行(默认 yolo)
 zc --mode plan -m GLM-5.4 -r max "梳理这个仓库的模块结构"
@@ -142,7 +142,7 @@ zc models / zc sessions / zc check
 - stdout 只有 zcode 的回答(`--json` 时是一个 JSON 对象);进度(实时显示正在用的工具)、摘要、错误都走 stderr,所以 `zc "..." > answer.md` 可以直接用
 - 退出码:`0` 成功,`1` 任务失败或出错,`2` 用法错误,`130` 被 Ctrl-C 中断(会先让 zcode 停下当前回合再退出)
 - zcode 0.17+ 的子进程需要 Node ≥ 24:当前 node 不够新时,与 server 一样自动改用 `~/.zcode-mcp/runtime/` 或 `ZCODE_NODE_BIN`
-- 完整参数见 `zc --help`
+- 完整参数见 `zc --help`;MCP 与 `zc` 各自适合什么场景,见 `skill/references/usage.md`「MCP 还是 zc?」
 
 ## 🎯 使用示例
 

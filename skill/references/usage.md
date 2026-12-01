@@ -17,6 +17,29 @@ zcode 负责:在指定目录里读代码、改代码、跑命令、跑 git、自
    - `plan`:只读分析——让外部模型先"问 zcode 这个代码库怎么回事"非常好用。
 6. **model/reasoning**:`GLM-5.3` + `max` 是默认;简单机械改动可 `GLM-5.3-Flash` + `high` 省额度。
 
+## MCP 还是 `zc`?
+
+两者是同一个引擎(同一套凭据、白名单、模型选择),区别只在调用通道:
+
+| 场景 | 用 | 原因 |
+|---|---|---|
+| agent 交互式委派、几分钟内能完成的任务 | MCP `zcode_run` | 参数有类型和说明,不经过 shell(多行/带引号的提示词无需转义);server 常驻,app-server 只启动一次;权限可以按工具单独放行 |
+| 长任务、想边等边做别的、多个目录并行 | `zc` 放后台 | MCP 调用会阻塞调用方直到返回;shell 后台任务完成后再取结果,还能同时跑几个 |
+| 输入来自命令输出(diff、日志、测试失败) | `zc ... -` | `git diff \| zc "review:" -` 直接管道,不必先把内容读进调用方上下文 |
+| 结果很长、只想挑着看 | `zc ... > out.md` 或 `--json` | 回答落盘,调用方按需读取,不撑爆上下文 |
+| 没有 MCP 的 agent、脚本、CI | `zc` | 任何能执行命令的地方都能用;退出码可判断成败 |
+
+agent 用 `zc` 传多行提示词时,用 `-` 加 quoted heredoc,完全避免 shell 转义:
+
+```bash
+zc --mode plan -C /abs/path/to/project - <<'EOF'
+分析 src/ 的模块结构,列出实现 X 需要改动的文件和函数;
+注意 "引号"、$变量、`反引号` 都会原样传给 zcode。
+EOF
+```
+
+`zc` 的 stdout 只有回答(`--json` 时是一个对象,含 `ok/text/session_id/tools/tokens/duration_s/error`),摘要和进度在 stderr;退出码 0 成功、1 失败、2 用法错误、130 被中断。
+
 ## 典型工作流(外部 agent 视角)
 
 ```

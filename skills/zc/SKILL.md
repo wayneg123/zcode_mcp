@@ -1,6 +1,6 @@
 ---
 name: zc
-description: 用 `zc` 命令把编码任务委派给本机 zcode agent(GLM-5.x 模型)执行,包括只读分析代码库、按要求改代码并跑测试、review diff 或日志。支持后台长任务、多目录并行、会话续接和 JSON 输出。用户提到 zc、zcode、GLM,或者说"交给 zcode""让 zcode 去做""委派给本地 agent""省点 token""几个任务并行跑"时使用本 skill;要在终端、脚本、CI 或后台调用 zcode 时也用,即使用户没提 zc 这个名字。Use when delegating coding work to the local zcode agent through the zc CLI, e.g. to offload or delegate a task, run it in the background or in parallel, pipe a git diff or test log to zcode, or continue a zcode session.
+description: 用 zc 命令把编码任务委派给本机 zcode agent(GLM)执行。
 ---
 
 # zc:把任务交给本机 zcode

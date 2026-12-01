@@ -14,13 +14,14 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 const MOCK = fileURLToPath(new URL("./fixtures/mock-app-server.cjs", import.meta.url));
 const SERVER = fileURLToPath(new URL("../dist/index.js", import.meta.url));
 
-async function startServer(t, { env = {}, credentials } = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "zcode-mcp-test-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+/** `root` reuses an earlier server's directories, i.e. a server restart with the same HOME. */
+async function startServer(t, { env = {}, credentials, root: reuse } = {}) {
+  const root = reuse ?? realpathSync(mkdtempSync(join(tmpdir(), "zcode-mcp-test-")));
+  if (!reuse) t.after(() => rmSync(root, { recursive: true, force: true }));
   const home = join(root, "home");
   const work = join(root, "work");
   mkdirSync(join(home, ".zcode/v2"), { recursive: true });
-  mkdirSync(work);
+  mkdirSync(work, { recursive: true });
   if (credentials) writeFileSync(join(home, ".zcode/v2/credentials.json"), JSON.stringify(credentials));
 
   const childEnv = { ...process.env };
@@ -51,7 +52,8 @@ async function startServer(t, { env = {}, credentials } = {}) {
     const r = await client.callTool({ name: "zcode_run", arguments: { cwd: work, ...args } }, undefined, { timeout: 60_000 });
     return { isError: r.isError === true, text: r.content?.[0]?.text ?? "" };
   };
-  return { client, run, home, work, isClosed: () => closed };
+  const stop = () => client.close().catch(() => {});
+  return { client, run, stop, root, home, work, isClosed: () => closed };
 }
 
 const sessionOf = (text) => text.match(/session_id: (sess_\S+)/)?.[1];
@@ -167,4 +169,114 @@ test("a follow-up's result does not repeat the previous turn's answer", async (t
   assert.equal(r.isError, false, r.text);
   assert.doesNotMatch(r.text, /STALE-PREVIOUS-TURN/);
   assert.match(r.text, /^done/);
+});
+
+// Writes (and afterwards deletes) throwaway items in the login keychain, so it only runs on request:
+//   ZCODE_MCP_KEYCHAIN_TESTS=1 npm test
+test("keychain: v2:os decrypts, ZCODE_MCP_KEYCHAIN_CACHE serves restarts, a changed record invalidates it", {
+  skip: process.env.ZCODE_MCP_KEYCHAIN_TESTS === "1" && platform() === "darwin" ? false : "set ZCODE_MCP_KEYCHAIN_TESTS=1 (macOS)",
+}, async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const sec = (args, input) => {
+    try { return execFileSync("security", args, { input, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }); }
+    catch { return null; }
+  };
+  const provider = "account:bigmodel-team-coding-plan";
+  const gcm = (plain, k) => {
+    const iv = randomBytes(12);
+    const c = createCipheriv("aes-256-gcm", k, iv);
+    const ct = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+    return [iv, c.getAuthTag(), ct].map((b) => b.toString("base64url")).join(".");
+  };
+  const master = randomBytes(32);
+  const fp = createHash("sha256").update(master).digest("hex").slice(0, 24);
+  const record = () => `enc:v2:os:${fp}:${gcm("test-api-key.0123456789", master)}`;
+  const env = { ZCODE_MCP_KEYCHAIN_CACHE: "1" };
+
+  const first = await startServer(t, { env });
+  const credPath = join(first.home, ".zcode/v2/credentials.json");
+  const writeCreds = () => writeFileSync(credPath, JSON.stringify({ [`account-provider:coding-plan:${provider}:account:1:api-key`]: record() }));
+  const sha = (s) => createHash("sha256").update(s).digest("hex");
+  // Stand-in for zcode's own master-key item, keyed to this throwaway HOME.
+  const zcodeItem = ["-s", "ZCode Credential Encryption", "-a", sha(credPath)];
+  const cacheItem = ["-s", "zcode-mcp provider api key", "-a", `${provider}@${sha(credPath).slice(0, 16)}`];
+  t.after(() => { sec(["delete-generic-password", ...zcodeItem]); sec(["delete-generic-password", ...cacheItem]); });
+  sec(["-i"], `add-generic-password -U ${zcodeItem.map((a) => `"${a}"`).join(" ")} -w "${master.toString("base64url")}"\n`);
+  writeCreds();
+
+  const headers = async (srv) => JSON.parse((await srv.run({ prompt: `headers:${provider}` })).text.split("\n\n---")[0]);
+
+  assert.deepEqual(await headers(first), { headersApplied: true, requestAuth: { apiKey: "test-api-key.0123456789" } });
+  assert.match(sec(["find-generic-password", ...cacheItem]) ?? "", /"icmt"<blob>="[a-f0-9]{32}"/, "cache item written");
+  await first.stop();
+
+  // zcode's item is gone: only the bridge's cache can answer after a restart.
+  sec(["delete-generic-password", ...zcodeItem]);
+  const second = await startServer(t, { env, root: first.root });
+  assert.deepEqual(await headers(second), { headersApplied: true, requestAuth: { apiKey: "test-api-key.0123456789" } });
+  await second.stop();
+
+  // Same key, new ciphertext (what a re-login / rotation looks like): the cache entry no longer applies.
+  writeCreds();
+  const third = await startServer(t, { env, root: first.root });
+  assert.equal((await headers(third)).headersApplied, false);
+  await third.stop();
+
+  // Without the opt-in, nothing is read from the cache either.
+  sec(["-i"], `add-generic-password -U ${zcodeItem.map((a) => `"${a}"`).join(" ")} -w "${master.toString("base64url")}"\n`);
+  sec(["delete-generic-password", ...cacheItem]);
+  const plain = await startServer(t, { root: first.root });
+  assert.equal((await headers(plain)).headersApplied, true);
+  assert.equal(sec(["find-generic-password", ...cacheItem]), null, "no cache item without ZCODE_MCP_KEYCHAIN_CACHE=1");
+});
+
+test("keychain: ZCODE_MCP_KEYCHAIN_CACHE=master keeps working after a re-login without asking zcode's item", {
+  skip: process.env.ZCODE_MCP_KEYCHAIN_TESTS === "1" && platform() === "darwin" ? false : "set ZCODE_MCP_KEYCHAIN_TESTS=1 (macOS)",
+}, async (t) => {
+  const { execFileSync } = await import("node:child_process");
+  const sec = (args, input) => {
+    try { return execFileSync("security", args, { input, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }); }
+    catch { return null; }
+  };
+  const provider = "account:bigmodel-team-coding-plan";
+  const gcm = (plain, k) => {
+    const iv = randomBytes(12);
+    const c = createCipheriv("aes-256-gcm", k, iv);
+    const ct = Buffer.concat([c.update(plain, "utf8"), c.final()]);
+    return [iv, c.getAuthTag(), ct].map((b) => b.toString("base64url")).join(".");
+  };
+  const fpOf = (k) => createHash("sha256").update(k).digest("hex").slice(0, 24);
+  const master = randomBytes(32);
+  const env = { ZCODE_MCP_KEYCHAIN_CACHE: "master" };
+
+  const first = await startServer(t, { env });
+  const credPath = join(first.home, ".zcode/v2/credentials.json");
+  const writeCreds = (k, plain) => writeFileSync(credPath, JSON.stringify({
+    [`account-provider:coding-plan:${provider}:account:1:api-key`]: `enc:v2:os:${fpOf(k)}:${gcm(plain, k)}`,
+  }));
+  const sha = createHash("sha256").update(credPath).digest("hex");
+  const zcodeItem = ["-s", "ZCode Credential Encryption", "-a", sha];
+  const masterItem = ["-s", "zcode-mcp zcode master key", "-a", sha];
+  t.after(() => { sec(["delete-generic-password", ...zcodeItem]); sec(["delete-generic-password", ...masterItem]); });
+  sec(["-i"], `add-generic-password -U -s "ZCode Credential Encryption" -a "${sha}" -w "${master.toString("base64url")}"\n`);
+  writeCreds(master, "key-before.relogin");
+
+  const headers = async (srv) => JSON.parse((await srv.run({ prompt: `headers:${provider}` })).text.split("\n\n---")[0]);
+
+  assert.deepEqual(await headers(first), { headersApplied: true, requestAuth: { apiKey: "key-before.relogin" } });
+  assert.match(sec(["find-generic-password", ...masterItem]) ?? "", new RegExp(`"icmt"<blob>="${fpOf(master)}"`));
+  await first.stop();
+
+  // zcode's item is gone and the record changed (a re-login): only the cached master key can help.
+  sec(["delete-generic-password", ...zcodeItem]);
+  writeCreds(master, "key-after.relogin");
+  const second = await startServer(t, { env, root: first.root });
+  assert.deepEqual(await headers(second), { headersApplied: true, requestAuth: { apiKey: "key-after.relogin" } });
+  await second.stop();
+
+  // zcode regenerated its master key: the cached one must not be used (fingerprint mismatch).
+  writeCreds(randomBytes(32), "key-new.master");
+  const third = await startServer(t, { env, root: first.root });
+  assert.equal((await headers(third)).headersApplied, false);
+  await third.stop();
 });

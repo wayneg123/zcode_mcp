@@ -157,6 +157,7 @@ GPT:   (审查 diff)zcode_run(session_id=sess_d01ae756..., prompt="单测里补�
 | `ZCODE_MCP_AUTO_PROXY` | `1` | 自动检测 macOS 系统代理并透传(`0` 关闭) |
 | `ZCODE_MCP_DEBUG` | – | `1` 时 stderr 输出调试日志 |
 | `ZCODE_MCP_ALLOWED_ROOTS` | 不限 | cwd 白名单,`:` 分隔的绝对路径;设置后 `zcode_run`/`zcode_sessions` 的 cwd 必须位于其中(解析软链后比较) |
+| `ZCODE_MCP_KEYCHAIN_CACHE` | – | 免钥匙串弹窗(代价见 FAQ):`1`/`apikey` 缓存解密出的 api-key(条目 `zcode-mcp provider api key`,zcode 重新登录后再弹一次);`master` 缓存 zcode 主密钥(条目 `zcode-mcp zcode master key`,首次授权后永不再弹) |
 | `ZCODE_MCP_DEFAULT_MODE` | `yolo` | 调用方未传 `mode` 时使用的模式,如 `plan`/`guarded`(调用方显式传入的 mode 不受限) |
 | `ZCODE_CREDENTIAL_SECRET` | 机器指纹派生 | 仅 `enc:v1` 凭据使用的密钥(与 zcode 客户端一致,一般无需设) |
 
@@ -220,7 +221,16 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 
 **Q: 默认 yolo 安全吗?** 等于把本机代码执行权交给调用方 agent,而且**绕过调用方自己的权限/沙箱**(例如 Claude Code 对 Bash 的确认与沙箱管不到 zcode 子进程)。调用方一旦被仓库里的内容 prompt-injection,就能借 `zcode_run` 在任意目录执行任意命令。只注册给信任的客户端,并建议设置 `ZCODE_MCP_ALLOWED_ROOTS`,更保守再加 `ZCODE_MCP_DEFAULT_MODE=plan`。
 
-**Q: 钥匙串弹窗点「允许」还是「始终允许」?** 推荐「允许」:每个 server 进程只问一次。「始终允许」会把 `/usr/bin/security` 加进该钥匙串条目的访问控制列表,此后本机任何以你身份运行的进程都能静默读出 zcode 主密钥。
+**Q: 每个新会话都弹钥匙串密码框,能免掉吗?** 默认每个 server 进程(≈ 每个客户端会话)在第一次调用模型时弹一次。用 `ZCODE_MCP_KEYCHAIN_CACHE` 免掉,两档可选:
+
+| 取值 | 缓存什么 | 之后还会弹吗 | 本机同用户进程能静默读到 |
+|---|---|---|---|
+| `1` / `apikey` | 解密后的 api-key | zcode 重新登录/换 key 时弹一次(记录密文变化,缓存自动失效) | 这个 api-key |
+| `master` | zcode 的凭据主密钥 | 不再弹(除非 zcode 重新生成主密钥) | 主密钥,即能解开 zcode 存的全部凭据(含账号 token) |
+
+"不弹窗"本身就意味着同用户进程能经 `security` 静默读到缓存的东西,这一点无法绕开;单人单机可选 `master`,否则用 `apikey`。清除缓存:`security delete-generic-password -s "zcode-mcp provider api key"` / `-s "zcode-mcp zcode master key"`。
+
+**Q: 直接在弹窗里点「始终允许」不行吗?** 不行。zcode 主密钥条目绑定了 ZCode.app 的 Team ID 分区(`partition_id = teamid:…`),只信任 ZCode.app 本身,`/usr/bin/security` 每次读取都会重新弹窗,「始终允许」不会生效——这正是上面缓存方案存在的原因。
 
 **Q: 能省多少 token?** 编码细节(读文件、跑测试的 IO)全部消耗在 zcode 侧;调用方只花规划与审查。参考:一次典型任务 zcode 侧 in≈70k tokens,调用方仅见数百 token 的答复。
 
@@ -233,7 +243,7 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 - `zcode_run` 默认 `yolo` 全自动执行,且不受调用方 agent 的权限确认/沙箱约束——只给信任的 MCP 客户端;建议设 `ZCODE_MCP_ALLOWED_ROOTS`(必要时 `ZCODE_MCP_DEFAULT_MODE=plan`)
 - `session_id` 可续接本机**任意** zcode 会话(包括你在桌面版里开的),续接沿用该会话原有的 mode
 - app-server 上抛的权限/用户输入/凭据加解密交互(`interaction/*`)一律自动**拒绝**(无头无法应答),不会挂起
-- 凭据只在本地解密,经 stdin 交给本机 zcode 子进程,再由它发往模型 API;不落盘。zcode 4.x 的主密钥读取需经 macOS 钥匙串授权
+- 凭据只在本地解密,经 stdin 交给本机 zcode 子进程,再由它发往模型 API;不落盘。zcode 4.x 的主密钥读取需经 macOS 钥匙串授权;开启 `ZCODE_MCP_KEYCHAIN_CACHE` 后 api-key 或主密钥会存在 bridge 自己的钥匙串条目里(同用户进程可静默读取,见 FAQ)
 - zcode 子进程(以及它代你执行的 shell 命令)继承 MCP server 的**全部环境变量**;不要在启动 MCP 客户端的环境里放无关的密钥
 - 自动探测到的系统代理会以 `HTTPS_PROXY`/`HTTP_PROXY` 传给子进程,agent 执行的命令同样会走代理(不读取系统的代理例外列表)
 
@@ -242,6 +252,7 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 ```bash
 npm run build                      # 编译到 dist/
 npm test                           # mock app-server 回归测试 + 真实 zcode_check 冒烟(先 build)
+ZCODE_MCP_KEYCHAIN_TESTS=1 npm test  # 额外跑钥匙串测试(会在 login 钥匙串里临时增删测试条目)
 node scripts/e2e.mjs               # 端到端:zcode_run 真实任务 + 追问 + 会话列表
 node scripts/probe.mjs "..."       # 直接驱动 app-server 协议(逆向用)
 ```

@@ -35,7 +35,75 @@ export const DEFAULT_ZCODE_BIN = "/Applications/ZCode.app/Contents/Resources/glm
 const KEYCHAIN_SERVICE = "ZCode Credential Encryption";
 const KEYCHAIN_TIMEOUT_MS = 120_000;
 
+/**
+ * Opt-in keychain cache in items owned by this bridge. zcode's own master-key item is bound to
+ * ZCode.app's team-id partition, so every read by /usr/bin/security prompts and "Always Allow"
+ * cannot stick; items that `security` creates itself are readable by it without a prompt.
+ *   ZCODE_MCP_KEYCHAIN_CACHE=1 (or apikey)  cache each decrypted api key; a re-login (new record)
+ *                                           costs one prompt. zcode's master key is never copied.
+ *   ZCODE_MCP_KEYCHAIN_CACHE=master         cache zcode's master key; after the first prompt, new
+ *                                           records decrypt silently too. Broadest exposure: any
+ *                                           same-user process can read it and decrypt every zcode
+ *                                           credential (account tokens included).
+ */
+const KEY_CACHE_SERVICE = "zcode-mcp provider api key";
+const MASTER_CACHE_SERVICE = "zcode-mcp zcode master key";
+const KEY_CACHE_TIMEOUT_MS = 15_000;
+// Values are written through `security -i` on stdin (never argv); keep them to quote-safe characters.
+const CACHEABLE_KEY_RE = /^[A-Za-z0-9._-]{8,1024}$/;
+const CACHE_ACCOUNT_RE = /^[A-Za-z0-9:._@-]{1,256}$/;
+
 const credentialsPath = (): string => join(homedir(), ".zcode/v2/credentials.json");
+const keyFingerprint = (key: Buffer): string => createHash("sha256").update(key).digest("hex").slice(0, 24);
+
+function keyCacheMode(): "apikey" | "master" | null {
+  if (platform() !== "darwin") return null;
+  const v = process.env.ZCODE_MCP_KEYCHAIN_CACHE?.trim();
+  if (v === "1" || v === "apikey") return "apikey";
+  if (v === "master") return "master";
+  return null;
+}
+
+/**
+ * Run /usr/bin/security against the user's real keychains. `security` finds them via $HOME, but the
+ * keychain belongs to the account, not to whatever HOME this process was given (sandboxes, tests).
+ */
+function runSecurity(args: string[], stdin?: string, timeoutMs = KEY_CACHE_TIMEOUT_MS): Promise<string> {
+  return new Promise((ok, fail) => {
+    const env = { ...process.env, HOME: userInfo().homedir };
+    const child = execFile("security", args, { encoding: "utf8", timeout: timeoutMs, env }, (err, stdout) =>
+      err ? fail(err) : ok(stdout),
+    );
+    child.stdin?.end(stdin ?? "");
+  });
+}
+
+interface KeyCacheRef {
+  /** providerId + which credential store it came from (so separate HOMEs never share an entry). */
+  account: string;
+  /** Hash of the encrypted record: changes whenever zcode re-issues or re-encrypts the key. */
+  tag: string;
+}
+
+async function readCachedSecret(service: string, ref: KeyCacheRef): Promise<string | null> {
+  try {
+    const attrs = await runSecurity(["find-generic-password", "-s", service, "-a", ref.account]);
+    if (!attrs.includes(`"icmt"<blob>="${ref.tag}"`)) return null; // stale or absent
+    const value = (await runSecurity(["find-generic-password", "-s", service, "-a", ref.account, "-w"])).trim();
+    return CACHEABLE_KEY_RE.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedSecret(service: string, ref: KeyCacheRef, value: string): Promise<boolean> {
+  if (!CACHEABLE_KEY_RE.test(value) || !CACHE_ACCOUNT_RE.test(ref.account) || !/^[a-f0-9]+$/.test(ref.tag)) return false;
+  const line =
+    `add-generic-password -U -s "${service}" -a "${ref.account}" -j "${ref.tag}"` +
+    ` -l "${service}" -w "${value}"\n`;
+  await runSecurity(["-i"], line);
+  return (await readCachedSecret(service, ref)) === value;
+}
 
 const ACCOUNT_PROVIDERS = [
   "account:zai-individual-coding-plan",
@@ -596,8 +664,28 @@ export class ZcodeProtocolClient extends EventEmitter {
   async readProviderApiKey(providerId: string): Promise<string | null> {
     const stored = this.findProviderCredential(providerId);
     if (!stored) return null;
+    // Only keychain-backed (v2:os) records cost a prompt, so only those are worth caching.
+    const cache: KeyCacheRef | null =
+      stored.startsWith("enc:v2:os:") && keyCacheMode() === "apikey"
+        ? {
+            account: `${providerId}@${createHash("sha256").update(resolve(credentialsPath())).digest("hex").slice(0, 16)}`,
+            tag: createHash("sha256").update(stored).digest("hex").slice(0, 32),
+          }
+        : null;
+    if (cache) {
+      const hit = await readCachedSecret(KEY_CACHE_SERVICE, cache);
+      if (hit) {
+        this.logger(`using cached api key for ${providerId} (keychain item "${KEY_CACHE_SERVICE}")`);
+        return hit;
+      }
+    }
     try {
-      return await this.decryptCredential(stored);
+      const key = await this.decryptCredential(stored);
+      if (cache) {
+        const saved = await writeCachedSecret(KEY_CACHE_SERVICE, cache, key).catch(() => false);
+        this.logger(saved ? `cached api key for ${providerId}` : `api key for ${providerId} was not cached`);
+      }
+      return key;
     } catch (e) {
       this.logger(`credential for ${providerId} could not be decrypted: ${e instanceof Error ? e.message : String(e)}`);
       return null;
@@ -620,8 +708,8 @@ export class ZcodeProtocolClient extends EventEmitter {
       if (source !== "os") {
         throw new ZcodeProtocolError(`credential: enc:v2:${source} is not supported (only enc:v2:os)`);
       }
-      const key = await this.osMasterKey();
-      if (createHash("sha256").update(key).digest("hex").slice(0, 24) !== fingerprint) {
+      const key = await this.osMasterKey(fingerprint);
+      if (keyFingerprint(key) !== fingerprint) {
         throw new ZcodeProtocolError("credential: keychain master key does not match the stored credential");
       }
       return aesGcmDecrypt(payload, key);
@@ -636,40 +724,51 @@ export class ZcodeProtocolClient extends EventEmitter {
     return v; // legacy plaintext record
   }
 
-  private osKeyPromise: Promise<Buffer> | null = null;
+  private osKey: { fingerprint: string; key: Promise<Buffer> } | null = null;
 
   /**
-   * Read zcode's credential master key from the macOS login keychain, once per process.
-   * The item's ACL trusts ZCode.app only, so macOS asks the user to allow `security` to read it;
-   * a denial is not cached, the next request asks again.
+   * zcode's credential master key for records carrying `fingerprint`, memoized per process.
+   * Order: in-memory > bridge-owned cache (ZCODE_MCP_KEYCHAIN_CACHE=master) > zcode's own keychain
+   * item, whose ACL trusts ZCode.app only, so macOS asks the user to allow `security` to read it.
+   * Failures are not memoized: the next request tries (and, if needed, asks) again.
    */
-  private osMasterKey(): Promise<Buffer> {
-    if (this.osKeyPromise) return this.osKeyPromise;
+  private osMasterKey(fingerprint: string): Promise<Buffer> {
+    if (this.osKey?.fingerprint === fingerprint) return this.osKey.key;
     if (platform() !== "darwin") {
       return Promise.reject(new ZcodeProtocolError("credential: enc:v2:os credentials are only supported on macOS"));
     }
     const account = createHash("sha256").update(resolve(credentialsPath())).digest("hex");
-    this.logger("reading zcode credential master key from the macOS keychain (a system prompt may appear)");
-    const p = new Promise<Buffer>((ok, fail) => {
-      execFile(
-        "security",
+    const ref: KeyCacheRef = { account, tag: fingerprint };
+    const cacheMaster = keyCacheMode() === "master";
+    const p = (async () => {
+      if (cacheMaster) {
+        const cached = await readCachedSecret(MASTER_CACHE_SERVICE, ref);
+        const key = cached && /^[A-Za-z0-9_-]{43}$/.test(cached) ? Buffer.from(cached, "base64url") : null;
+        if (key && key.length === 32 && keyFingerprint(key) === fingerprint) {
+          this.logger(`using cached zcode master key (keychain item "${MASTER_CACHE_SERVICE}")`);
+          return key;
+        }
+      }
+      this.logger("reading zcode credential master key from the macOS keychain (a system prompt may appear)");
+      const stdout = await runSecurity(
         ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
-        { encoding: "utf8", timeout: KEYCHAIN_TIMEOUT_MS },
-        (err, stdout) => {
-          if (err) {
-            fail(new ZcodeProtocolError(`credential: keychain read failed or was denied (${(err as any).code ?? err.message})`));
-            return;
-          }
-          const encoded = stdout.trim();
-          const key = /^[A-Za-z0-9_-]{43}$/.test(encoded) ? Buffer.from(encoded, "base64url") : null;
-          if (!key || key.length !== 32) fail(new ZcodeProtocolError("credential: keychain master key has an unexpected format"));
-          else ok(key);
-        },
-      );
-    });
-    this.osKeyPromise = p;
+        undefined,
+        KEYCHAIN_TIMEOUT_MS,
+      ).catch((err) => {
+        throw new ZcodeProtocolError(`credential: keychain read failed or was denied (${err?.code ?? err?.message ?? err})`);
+      });
+      const encoded = stdout.trim();
+      const key = /^[A-Za-z0-9_-]{43}$/.test(encoded) ? Buffer.from(encoded, "base64url") : null;
+      if (!key || key.length !== 32) throw new ZcodeProtocolError("credential: keychain master key has an unexpected format");
+      if (cacheMaster && keyFingerprint(key) === fingerprint) {
+        const saved = await writeCachedSecret(MASTER_CACHE_SERVICE, ref, encoded).catch(() => false);
+        this.logger(saved ? "cached zcode master key" : "zcode master key was not cached");
+      }
+      return key;
+    })();
+    this.osKey = { fingerprint, key: p };
     p.catch(() => {
-      if (this.osKeyPromise === p) this.osKeyPromise = null;
+      if (this.osKey?.key === p) this.osKey = null;
     });
     return p;
   }

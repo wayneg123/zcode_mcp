@@ -2,8 +2,8 @@
 // Probe the zcode app-server protocol (ZCode Protocol over stdio, line-delimited JSON).
 // v3: pushes account provider config + answers provider runtime headers, then runs a prompt.
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { homedir, platform, userInfo } from "node:os";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { homedir, platform, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { createHash, createDecipheriv } from "node:crypto";
 
@@ -74,9 +74,10 @@ function buildAccountConfig(providerId) {
 const childEnv = { ...process.env };
 if (!childEnv.NODE_EXTRA_CA_CERTS) {
   try {
-    const { execSync } = await import("node:child_process");
-    const pem = execSync(
-      "security find-certificate -a -p /System/Library/Keychains/SystemRootCertificates.keychain",
+    const { execFileSync } = await import("node:child_process");
+    const pem = execFileSync(
+      "security",
+      ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"],
       { maxBuffer: 20 * 1024 * 1024 }
     );
     if (pem.length > 1000) {
@@ -89,8 +90,8 @@ if (!childEnv.NODE_EXTRA_CA_CERTS) {
 }
 if (!childEnv.HTTPS_PROXY && process.env.ZCODE_MCP_AUTO_PROXY !== "0") {
   try {
-    const { execSync } = await import("node:child_process");
-    const out = execSync("scutil --proxy").toString();
+    const { execFileSync } = await import("node:child_process");
+    const out = execFileSync("scutil", ["--proxy"]).toString();
     const enabled = /HTTPSEnable : 1/.test(out);
     const host = out.match(/HTTPSProxy : (\S+)/)?.[1];
     const port = out.match(/HTTPSPort : (\d+)/)?.[1];
@@ -211,7 +212,10 @@ try {
   const msgs = await request("session/messages", { sessionId }).catch((e) => ({ error: e.message.slice(0, 150) }));
   const list = msgs?.messages ?? [];
   console.log(`\n=== session/messages (${list.length}) ===`);
-  (await import("node:fs")).writeFileSync("/tmp/probe-msgs.json", JSON.stringify(list, null, 1));
+  // Transcripts can contain code and secrets: write them into a fresh 0700 dir, never a fixed /tmp path.
+  const dumpPath = join(mkdtempSync(join(tmpdir(), "zcode-probe-")), "messages.json");
+  (await import("node:fs")).writeFileSync(dumpPath, JSON.stringify(list, null, 1), { mode: 0o600 });
+  console.log(`messages written to ${dumpPath}`);
 
   await request("session/close", { sessionId }).catch(() => {});
 } catch (e) {

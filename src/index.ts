@@ -10,7 +10,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { existsSync, statSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { delimiter, isAbsolute, resolve, sep } from "node:path";
 import { z } from "zod";
 import {
   ZcodeProtocolClient,
@@ -50,13 +50,50 @@ async function getClient(): Promise<ZcodeProtocolClient> {
   }
 }
 
+const MODES = ["plan", "build", "edit", "yolo", "guarded", "auto"] as const;
+
+/** Mode used when the caller omits one. ZCODE_MCP_DEFAULT_MODE lets the operator pick a safer default. */
+function defaultMode(): PermissionMode {
+  const m = process.env.ZCODE_MCP_DEFAULT_MODE?.trim();
+  if (!m) return "yolo";
+  if (!(MODES as readonly string[]).includes(m)) {
+    throw new ZcodeProtocolError(`invalid ZCODE_MCP_DEFAULT_MODE: ${m.slice(0, 24)} (want one of ${MODES.join("/")})`);
+  }
+  return m as PermissionMode;
+}
+
+/**
+ * Optional workspace allowlist: ZCODE_MCP_ALLOWED_ROOTS is a PATH-style list of directories
+ * (":"-separated on macOS). When set, every cwd must be one of them or inside one of them,
+ * compared after resolving symlinks. Unset = any existing directory (previous behaviour).
+ */
+function allowedRoots(): string[] | null {
+  const raw = process.env.ZCODE_MCP_ALLOWED_ROOTS?.trim();
+  if (!raw) return null;
+  const roots = raw
+    .split(delimiter)
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((r) => {
+      if (!isAbsolute(r)) throw new ZcodeProtocolError(`ZCODE_MCP_ALLOWED_ROOTS entries must be absolute: ${r}`);
+      return realpathSync(r);
+    });
+  if (!roots.length) throw new ZcodeProtocolError("ZCODE_MCP_ALLOWED_ROOTS is set but lists no directories");
+  return roots;
+}
+
 /** Validate a workspace directory (MCP params never reach the protocol layer unvalidated). */
 function resolveCwd(input?: string): string {
   const raw = input?.trim() || process.env.ZCODE_DEFAULT_CWD || process.cwd();
   const abs = isAbsolute(raw) ? raw : resolve(process.cwd(), raw);
+  if (!existsSync(abs)) throw new ZcodeProtocolError(`cwd is not an existing directory: ${raw}`);
   const real = realpathSync(abs);
-  if (!existsSync(real) || !statSync(real).isDirectory()) {
+  if (!statSync(real).isDirectory()) {
     throw new ZcodeProtocolError(`cwd is not an existing directory: ${raw}`);
+  }
+  const roots = allowedRoots();
+  if (roots && !roots.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))) {
+    throw new ZcodeProtocolError(`cwd is outside ZCODE_MCP_ALLOWED_ROOTS: ${real}`);
   }
   return real;
 }
@@ -97,6 +134,11 @@ function assertReasoning(level: string): string {
 }
 
 function pickModel(models: AvailableModel[], requested?: string): { model: AvailableModel; reasoning?: string } {
+  if (!models.length) {
+    throw new ZcodeProtocolError(
+      "no models available — check that zcode is logged in (open the ZCode desktop app once, or set ZCODE_PROVIDER).",
+    );
+  }
   const want = (requested?.trim() || process.env.ZCODE_MODEL || "").toLowerCase();
   let model: AvailableModel | undefined;
   if (want) {
@@ -160,7 +202,7 @@ function truncate(s: string): string {
 }
 
 const server = new McpServer(
-  { name: "zcode-mcp", version: "0.2.0" },
+  { name: "zcode-mcp", version: "0.3.0" },
   {
     instructions:
       "Delegate coding tasks to the zcode agent. The calling model should plan and break down work, then hand each concrete task to zcode_run with the project directory as cwd. Pass back the returned session_id to continue a conversation.",
@@ -174,15 +216,19 @@ server.registerTool(
     description:
       "Delegate a development task to the zcode coding agent. zcode works inside the given directory: it can read/edit files, run shell commands and git. Returns zcode's final answer plus a session_id that can be used to send follow-ups in the same conversation.",
     inputSchema: {
-      prompt: z.string().min(1).describe("Task instruction for zcode. Be concrete: what to change, where, and how to verify."),
+      prompt: z
+        .string()
+        .min(1)
+        .max(1_000_000)
+        .describe("Task instruction for zcode. Be concrete: what to change, where, and how to verify."),
       cwd: z
         .string()
         .optional()
         .describe("Absolute path of the project directory zcode should work in (required for any file work)."),
       mode: z
-        .enum(["plan", "build", "edit", "yolo", "guarded", "auto"])
+        .enum(MODES)
         .optional()
-        .describe("Permission mode. yolo = no confirmations (default, suitable for headless delegation); guarded = policy-gated; plan = read-only analysis."),
+        .describe("Permission mode. yolo = no confirmations (default unless the server sets ZCODE_MCP_DEFAULT_MODE; suitable for headless delegation); guarded = policy-gated; plan = read-only analysis."),
       model: z.string().optional().describe("Model id, e.g. GLM-5.3 (default) or GLM-5.3-Flash."),
       reasoning_level: z.string().optional().describe("Reasoning effort: low | high | max (default max)."),
       session_id: z.string().optional().describe("Continue a previous zcode conversation (from an earlier zcode_run result)."),
@@ -208,20 +254,24 @@ server.registerTool(
         log(`resuming session ${resumeId} in ${cwd}`);
         ({ sessionId } = await c.resumeSession(resumeId, cwd));
         models = cachedModels.get(cwd) ?? [];
+        if (!models.length) {
+          // First call after a server restart: nothing cached yet, so learn the model list from a
+          // short-lived read-only probe session.
+          const probe = await c.createSession(cwd, "plan");
+          await c.disposeSession(probe.sessionId);
+          models = probe.models;
+          cachedModels.set(cwd, models);
+        }
       } else {
-        log(`creating session in ${cwd}`);
-        const created = await c.createSession(cwd, (args.mode as PermissionMode) ?? "yolo");
+        const mode = (args.mode as PermissionMode | undefined) ?? defaultMode();
+        log(`creating ${mode} session in ${cwd}`);
+        const created = await c.createSession(cwd, mode);
         sessionId = created.sessionId;
         models = created.models;
         cachedModels.set(cwd, models);
       }
 
       const { model, reasoning } = pickModel(models, args.model);
-      if (!model) {
-        throw new ZcodeProtocolError(
-          "no models available — check that zcode is logged in (open the ZCode desktop app once, or set ZCODE_PROVIDER).",
-        );
-      }
       const level = assertReasoning(args.reasoning_level?.trim() || reasoning || "max");
 
       const started = Date.now();
@@ -230,9 +280,9 @@ server.registerTool(
 
       const messages = await c.readMessages(sessionId);
       // Only summarize messages produced by THIS turn (resumed sessions carry full history).
-      const summary = summarizeMessages(
-        messages.filter((m) => (m.info.time?.created ?? 0) >= started - 5_000),
-      );
+      // app-server and bridge share one clock, so no slack: a slack window used to pull the
+      // previous turn's final answer into a quick follow-up's result.
+      const summary = summarizeMessages(messages.filter((m) => (m.info.time?.created ?? 0) >= started));
 
       const toolCounts = new Map<string, number>();
       for (const t of summary.tools) toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
@@ -292,13 +342,17 @@ server.registerTool(
       const credDir = `${homedir()}/.zcode/v2/credentials.json`;
       const hasCred = existsSync(credDir);
       const preferred = process.env.ZCODE_PROVIDER ?? "account:bigmodel-individual-coding-plan";
-      const probe = await c.createSession(resolveCwd(undefined), "plan");
+      const cwd = resolveCwd(undefined);
+      const probe = await c.createSession(cwd, "plan");
+      await c.disposeSession(probe.sessionId);
       const models = probe.models.map((m) => m.modelId);
-      cachedModels.set(probe.sessionId, probe.models);
+      cachedModels.set(cwd, probe.models);
       const lines = [
         `binary: ${c.binaryPath}`,
         `credentials: ${hasCred ? `found (${credDir})` : `MISSING — log in via the ZCode desktop app`}`,
         `preferred_provider: ${preferred}`,
+        `default_mode: ${defaultMode()}`,
+        `allowed_roots: ${allowedRoots()?.join(", ") ?? "(any directory)"}`,
         `models: ${models.join(", ") || "(none)"}`,
         `status: ${models.length ? "ok" : "no models available"}`,
       ];

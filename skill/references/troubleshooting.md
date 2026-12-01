@@ -10,6 +10,9 @@
 | `app-server exited (1)` + zcode 日志 `SQLite migration ... sql_failed` | 同上:Node < 24 缺 `isTransaction` | 同上 |
 | `no models available` / `Select a model` | 桌面版从未登录,凭据缺失 | 打开 ZCode 桌面版登录一次;再跑 `zcode_check` |
 | `provider_not_found` | provider 推送未生效(桌面版换过账号/升级) | 重启 MCP server;仍失败则设 `ZCODE_PROVIDER` 为实际 provider id |
+| `provider_not_configured` / `missing an API key` | zcode 4.x 凭据(`enc:v2:os`)需要读钥匙串,授权被拒绝或超时 | 重试,在 macOS 弹窗点「允许」(不建议「始终允许」);`ZCODE_MCP_DEBUG=1` 日志里 `could not be decrypted` 会给出原因 |
+| `cwd is outside ZCODE_MCP_ALLOWED_ROOTS` | 设置了 cwd 白名单 | 把目标目录加入 `ZCODE_MCP_ALLOWED_ROOTS`(`:` 分隔) |
+| `a turn is already running in sess_...` | 同一会话上一轮还没结束 | 等上一轮返回,或不传 session_id 新开会话 |
 | `MODEL_TLS_VALIDATION_FAILED` / `unable to get local issuer certificate` | Node 内置 CA 缺 z.ai 证书链 | server 会自动导出 macOS 系统根证书到 `~/.zcode-mcp-system-roots.pem`;确认该文件存在且非空,或自备 bundle 设 `NODE_EXTRA_CA_CERTS` |
 | 连接超时(无代理环境) | Node 不走系统代理 | server 自动透传 macOS 系统代理;自定义代理设 `HTTPS_PROXY`;关闭自动检测设 `ZCODE_MCP_AUTO_PROXY=0` |
 | `turn timed out` | 任务超时 | 调大 `timeout_ms`;检查该 session 是否卡死(客户端侧重开新会话) |

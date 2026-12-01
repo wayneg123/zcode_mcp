@@ -3,11 +3,13 @@
 // Usage: node scripts/e2e.mjs
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { mkdirSync, rmSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
-const WORK = "/tmp/zcode-mcp-e2e";
-rmSync(WORK, { recursive: true, force: true });
-mkdirSync(WORK, { recursive: true });
+// Fresh private directory per run: a fixed /tmp path could be pre-created (and seeded) by another user.
+const WORK = realpathSync(mkdtempSync(join(tmpdir(), "zcode-mcp-e2e-")));
+console.log(`workspace: ${WORK}`);
 
 const transport = new StdioClientTransport({
   command: process.execPath,

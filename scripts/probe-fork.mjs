@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Isolate how the app-server behaves under fork()+IPC: where do session/event notifications go?
 import { fork } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { homedir, platform, userInfo } from "node:os";
+import { mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { homedir, platform, tmpdir, userInfo } from "node:os";
+import { join } from "node:path";
 import { createHash, createDecipheriv } from "node:crypto";
 
 const ZCODE_BIN = process.env.ZCODE_BIN ?? "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
@@ -88,6 +89,7 @@ function readApiKey(providerId) {
   return null;
 }
 
+const WORK = realpathSync(mkdtempSync(join(tmpdir(), "zcode-probe-")));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 setTimeout(() => { console.log("counts:", JSON.stringify(counts)); child.kill("SIGKILL"); process.exit(0); }, 60000).unref?.();
 
@@ -98,7 +100,7 @@ await req("provider/updateAccountConfig", {
   providers: { "account:bigmodel-individual-coding-plan": { access: { type: "zhipu-account", entitled: true } } },
   states: { "account:bigmodel-individual-coding-plan": { availability: "available", entitled: true, current: true } },
 });
-const created = await req("session/create", { workspace: { workspacePath: "/tmp", workspaceKey: "/tmp" }, mode: "yolo", titleGenerationEnabled: false });
+const created = await req("session/create", { workspace: { workspacePath: WORK, workspaceKey: WORK }, mode: "yolo", titleGenerationEnabled: false });
 const snap = created.value ?? created;
 const sid = snap.session?.sessionId ?? snap.sessionId;
 console.log("sessionId:", sid);

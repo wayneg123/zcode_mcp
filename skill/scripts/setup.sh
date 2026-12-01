@@ -11,15 +11,17 @@ REPO_URL="https://github.com/TechYan/zcode_mcp.git"
 NODE_VERSION="24.21.0"
 RUNTIME_ROOT="$HOME/.zcode-mcp/runtime"
 
-REPO_DIR="${1:-$HOME/zcode_mcp}"
-shift || true
+REPO_DIR="$HOME/zcode_mcp"
 REGISTER="all"
-for arg in "$@"; do
-  case "$arg" in
-    --register) shift; REGISTER="${1:-all}" ;;
-    --register=*) REGISTER="${arg#--register=}" ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --register) REGISTER="${2:-all}"; shift ;;
+    --register=*) REGISTER="${1#--register=}" ;;
     --no-register) REGISTER="none" ;;
+    -*) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
+    *) REPO_DIR="$1" ;;
   esac
+  shift
 done
 
 log() { printf '\033[1;32m[zcode-mcp]\033[0m %s\n' "$*"; }
@@ -32,7 +34,7 @@ if [ ! -f "$REPO_DIR/package.json" ]; then
 fi
 cd "$REPO_DIR"
 log "building in $REPO_DIR"
-npm install --silent
+if [ -f package-lock.json ]; then npm ci --silent; else npm install --silent; fi
 npm run build
 [ -f dist/index.js ] || die "build failed: dist/index.js missing"
 
@@ -51,17 +53,29 @@ if [ "$need_runtime" -eq 1 ]; then
     *) die "unsupported arch $(uname -m); install Node >= 24 manually and set ZCODE_NODE_BIN" ;;
   esac
   TARBALL="node-v${NODE_VERSION}-${NODE_ARCH}.tar.gz"
+  DIST_URL="https://nodejs.org/dist/v${NODE_VERSION}"
   log "downloading portable Node $NODE_VERSION ($NODE_ARCH)"
   mkdir -p "$RUNTIME_ROOT"
-  curl -fsSL --retry 3 -o "/tmp/$TARBALL" "https://nodejs.org/dist/v${NODE_VERSION}/${TARBALL}"
-  tar -xzf "/tmp/$TARBALL" -C "$RUNTIME_ROOT"
-  rm -f "/tmp/$TARBALL"
+  # Private scratch dir (not a guessable /tmp path) and a checksum check before anything is unpacked.
+  DL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zcode-mcp-node.XXXXXX")"
+  trap 'rm -rf "$DL_DIR"' EXIT
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$DL_DIR/$TARBALL" "$DIST_URL/$TARBALL"
+  curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$DL_DIR/SHASUMS256.txt" "$DIST_URL/SHASUMS256.txt"
+  EXPECTED="$(awk -v f="$TARBALL" '$2 == f { print $1 }' "$DL_DIR/SHASUMS256.txt")"
+  [ -n "$EXPECTED" ] || die "no checksum for $TARBALL in SHASUMS256.txt"
+  ACTUAL="$(shasum -a 256 "$DL_DIR/$TARBALL" | awk '{ print $1 }')"
+  [ "$EXPECTED" = "$ACTUAL" ] || die "checksum mismatch for $TARBALL (expected $EXPECTED, got $ACTUAL)"
+  log "checksum OK ($ACTUAL)"
+  tar -xzf "$DL_DIR/$TARBALL" -C "$RUNTIME_ROOT"
   "$RUNTIME_ROOT/node-v${NODE_VERSION}-${NODE_ARCH}/bin/node" --version || die "portable node broken"
 fi
 log "Node runtime OK ($RUNTIME_ROOT or system >= 24)"
 
 # --- 3. register clients ------------------------------------------------------
-SERVER_JS="$REPO_DIR/dist/index.js"
+SERVER_JS="$(cd "$REPO_DIR" && pwd)/dist/index.js"
+case "$SERVER_JS" in
+  *'"'*|*\\*) die "repo path must not contain quotes or backslashes (it is written into TOML): $SERVER_JS" ;;
+esac
 register_codex() {
   CODEX_CONFIG="$HOME/.codex/config.toml"
   [ -f "$CODEX_CONFIG" ] || touch "$CODEX_CONFIG"

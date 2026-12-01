@@ -12,7 +12,7 @@
  * answers `interaction/requestProviderRuntimeHeaders` with credentials. We replay that
  * role using the locally stored zcode credentials (~/.zcode/v2/credentials.json).
  */
-import { fork, execFileSync, type ChildProcess } from "node:child_process";
+import { fork, execFile, execFileSync, type ChildProcess } from "node:child_process";
 import {
   existsSync,
   readFileSync,
@@ -25,11 +25,17 @@ import {
   realpathSync,
 } from "node:fs";
 import { arch, homedir, platform, userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createHash, createDecipheriv } from "node:crypto";
 import { EventEmitter } from "node:events";
 
 export const DEFAULT_ZCODE_BIN = "/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs";
+
+/** zcode >= 4 keeps the credential master key in the OS keychain under this service name. */
+const KEYCHAIN_SERVICE = "ZCode Credential Encryption";
+const KEYCHAIN_TIMEOUT_MS = 120_000;
+
+const credentialsPath = (): string => join(homedir(), ".zcode/v2/credentials.json");
 
 const ACCOUNT_PROVIDERS = [
   "account:zai-individual-coding-plan",
@@ -80,6 +86,11 @@ export interface SessionMessage {
   parts?: MessagePart[];
 }
 
+interface TurnWaiter {
+  resolve: (r: TurnResult) => void;
+  reject: (e: Error) => void;
+}
+
 export class ZcodeProtocolError extends Error {
   constructor(
     message: string,
@@ -95,7 +106,7 @@ export class ZcodeProtocolClient extends EventEmitter {
   private child: ChildProcess | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; method: string }>();
-  private turnWaiters = new Map<string, (r: TurnResult) => void>();
+  private turnWaiters = new Map<string, TurnWaiter>();
   private booted = false;
   private buffer = "";
   private startWaiters: (() => void)[] = [];
@@ -216,8 +227,11 @@ export class ZcodeProtocolClient extends EventEmitter {
     this.child.on("exit", (code, signal) => {
       this.booted = false;
       this.child = null;
-      for (const [, p] of this.pending) p.reject(new ZcodeProtocolError(`app-server exited (${signal ?? code})`));
+      const exited = new ZcodeProtocolError(`app-server exited (${signal ?? code})`);
+      for (const [, p] of this.pending) p.reject(exited);
       this.pending.clear();
+      for (const w of [...this.turnWaiters.values()]) w.reject(exited);
+      this.turnWaiters.clear();
       this.emit("exit");
     });
 
@@ -278,27 +292,50 @@ export class ZcodeProtocolClient extends EventEmitter {
     reasoningLevel?: string,
     timeoutMs?: number,
   ): Promise<TurnResult> {
+    if (this.turnWaiters.has(sessionId)) {
+      throw new ZcodeProtocolError(`a turn is already running in ${sessionId}; wait for it or use a new session`, "turn_busy");
+    }
+    let timer: NodeJS.Timeout | undefined;
+    let entry!: TurnWaiter;
     const waiter = new Promise<TurnResult>((resolve, reject) => {
-      const t = setTimeout(() => {
-        this.turnWaiters.delete(sessionId);
+      entry = {
+        resolve: (r) => {
+          clearTimeout(timer);
+          if (this.turnWaiters.get(sessionId) === entry) this.turnWaiters.delete(sessionId);
+          resolve(r);
+        },
+        reject: (e) => {
+          clearTimeout(timer);
+          if (this.turnWaiters.get(sessionId) === entry) this.turnWaiters.delete(sessionId);
+          reject(e);
+        },
+      };
+      timer = setTimeout(() => {
         this.request("session/stop", { sessionId }).catch(() => {});
-        reject(new ZcodeProtocolError(`turn timed out after ${timeoutMs}ms`, "turn_timeout"));
+        entry.reject(new ZcodeProtocolError(`turn timed out after ${timeoutMs}ms`, "turn_timeout"));
       }, timeoutMs ?? 600_000);
-      this.turnWaiters.set(sessionId, (r) => {
-        clearTimeout(t);
-        this.turnWaiters.delete(sessionId);
-        resolve(r);
+      this.turnWaiters.set(sessionId, entry);
+    });
+    // The timer may reject before `return waiter` hands it to the caller (e.g. a slow
+    // session/send); mark it handled so that can never become a process-killing unhandled
+    // rejection. The caller still awaits the same promise and still sees the rejection.
+    waiter.catch(() => {});
+    try {
+      await this.request("session/send", {
+        sessionId,
+        content,
+        modelSelection: {
+          providerId: model.providerId,
+          modelId: model.modelId,
+          ...(reasoningLevel ? { options: { reasoningLevel } } : {}),
+        },
       });
-    });
-    await this.request("session/send", {
-      sessionId,
-      content,
-      modelSelection: {
-        providerId: model.providerId,
-        modelId: model.modelId,
-        ...(reasoningLevel ? { options: { reasoningLevel } } : {}),
-      },
-    });
+    } catch (e) {
+      // The turn never started: drop the waiter so its timer cannot fire later (that used to
+      // stop an unrelated turn and crash the server with an unhandled rejection).
+      entry.reject(e instanceof Error ? e : new Error(String(e)));
+      throw e;
+    }
     return waiter;
   }
 
@@ -389,11 +426,15 @@ export class ZcodeProtocolClient extends EventEmitter {
       const type = (msg.params?.type ?? payload.type) as string | undefined;
       if (type === "turn.completed" || type === "turn.failed" || type === "turn.ended") {
         this.logger(`turn event ${type} (sessionId=${sid ?? "?"}, waiters=${this.turnWaiters.size})`);
-        const waiter =
-          (sid ? this.turnWaiters.get(sid) : undefined) ??
-          (this.turnWaiters.size === 1 ? [...this.turnWaiters.values()][0] : undefined);
+        // An event naming a session only ever settles that session's turn; the single-waiter
+        // fallback is reserved for events that carry no session id at all.
+        const waiter = sid
+          ? this.turnWaiters.get(sid)
+          : this.turnWaiters.size === 1
+            ? [...this.turnWaiters.values()][0]
+            : undefined;
         if (waiter) {
-          waiter({
+          waiter.resolve({
             ok: type !== "turn.failed",
             error: payload.error ? { code: payload.error.code, message: payload.error.message } : undefined,
           });
@@ -412,18 +453,23 @@ export class ZcodeProtocolClient extends EventEmitter {
       return;
     }
     if (msg.method === "interaction/requestProviderRuntimeHeaders") {
-      const providerId = msg.params?.providerId as string | undefined;
-      const apiKey = providerId ? this.readProviderApiKey(providerId) : null;
-      this.respond(
-        msg.id,
-        apiKey
-          ? { headersApplied: true, requestAuth: { apiKey } }
-          : { headersApplied: false, errorMessage: `no credential found for ${providerId}` },
-      );
+      const providerId = typeof msg.params?.providerId === "string" ? (msg.params.providerId as string) : undefined;
+      // Async: decrypting a v2 credential may wait on a keychain prompt; never block the event loop.
+      void (async () => {
+        const apiKey = providerId ? await this.readProviderApiKey(providerId) : null;
+        this.respond(
+          msg.id,
+          apiKey
+            ? { headersApplied: true, requestAuth: { apiKey } }
+            : { headersApplied: false, errorMessage: `no usable credential for ${providerId}` },
+        );
+      })();
       return;
     }
-    // Permission / user-input / official-mcp-auth interactions: deny (headless callers cannot answer).
+    // Permission / user-input / credential-cipher / official-mcp-auth interactions: deny
+    // (headless callers cannot answer, and this bridge never encrypts into zcode's store).
     if (msg.method.startsWith("interaction/")) {
+      this.logger(`denied ${msg.method}`);
       this.respond(msg.id, { decision: "deny" });
       return;
     }
@@ -493,10 +539,11 @@ export class ZcodeProtocolClient extends EventEmitter {
     const states: Record<string, Record<string, unknown>> = {};
     const preferred = process.env.ZCODE_PROVIDER ?? "account:bigmodel-individual-coding-plan";
     let currentSet = false;
+    const preferredHasCred = this.hasProviderCredential(preferred);
     for (const p of ACCOUNT_PROVIDERS) {
-      const hasCred = this.readProviderApiKey(p) !== null;
+      const hasCred = this.hasProviderCredential(p);
       const isPreferred = p === preferred;
-      const entitled = hasCred && (!this.readProviderApiKey(preferred) || isPreferred);
+      const entitled = hasCred && (!preferredHasCred || isPreferred);
       const current = entitled && !currentSet;
       providers[p] = { access: { type: "zhipu-account", entitled } };
       states[p] = { availability: entitled ? "available" : "unavailable", entitled, current };
@@ -524,36 +571,123 @@ export class ZcodeProtocolClient extends EventEmitter {
     return "zcode-builtin:30:88e38574b72855470e74ea688babe38a5e8c14a42c908cb73098e115a0705a5d";
   }
 
-  /** Find + decrypt the coding-plan api key for a provider from the zcode credential store. */
-  readProviderApiKey(providerId: string): string | null {
+  /** The stored (still encrypted) coding-plan api-key record for a provider, without decrypting it. */
+  private findProviderCredential(providerId: string): string | null {
     try {
-      const path = join(homedir(), ".zcode/v2/credentials.json");
+      const path = credentialsPath();
       if (!existsSync(path)) return null;
-      const cred = JSON.parse(readFileSync(path, "utf8")) as Record<string, string>;
+      const cred = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
       const prefix = `account-provider:coding-plan:${providerId}:account:`;
       for (const [k, v] of Object.entries(cred)) {
         if (k.startsWith(prefix) && k.endsWith(":api-key") && typeof v === "string" && v.trim()) {
-          return this.decryptCredential(v.trim());
+          return v.trim();
         }
       }
-    } catch { /* best effort */ }
+    } catch { /* unreadable store counts as "no credential" */ }
     return null;
   }
 
-  /** zcode credential store values: "enc:v1:<iv>.<tag>.<ciphertext>", aes-256-gcm, base64url parts. */
-  private decryptCredential(v: string): string {
-    if (!v.startsWith("enc:v1:")) return v;
-    const secret =
-      (process.env.ZCODE_CREDENTIAL_SECRET ?? "").trim() ||
-      `zcode-credential-fallback:${platform()}:${homedir()}:${userInfo().username}`;
-    const key = createHash("sha256").update(secret).digest();
-    const parts = v.slice("enc:v1:".length).split(".");
-    if (parts.length !== 3) throw new ZcodeProtocolError("credential: invalid ciphertext format");
-    const iv = Buffer.from(parts[0], "base64url");
-    const tag = Buffer.from(parts[1], "base64url");
-    const ct = Buffer.from(parts[2], "base64url");
+  /** Whether a credential exists for the provider. Never decrypts (no keychain prompt). */
+  hasProviderCredential(providerId: string): boolean {
+    return this.findProviderCredential(providerId) !== null;
+  }
+
+  /** Find + decrypt the coding-plan api key for a provider. Returns null (and logs why) on failure. */
+  async readProviderApiKey(providerId: string): Promise<string | null> {
+    const stored = this.findProviderCredential(providerId);
+    if (!stored) return null;
+    try {
+      return await this.decryptCredential(stored);
+    } catch (e) {
+      this.logger(`credential for ${providerId} could not be decrypted: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+  }
+
+  /**
+   * zcode credential store value formats:
+   *   enc:v1:<iv>.<tag>.<ct>               key = sha256(ZCODE_CREDENTIAL_SECRET || machine fallback string)
+   *   enc:v2:os:<fp24>:<iv>.<tag>.<ct>     key = 32-byte master key held in the OS keychain (zcode >= 4)
+   * All aes-256-gcm with base64url parts. Unknown "enc:" formats fail closed: a ciphertext must
+   * never be forwarded as if it were the api key.
+   */
+  private async decryptCredential(v: string): Promise<string> {
+    if (v.startsWith("enc:v2:")) {
+      const [source, fingerprint, payload, ...rest] = v.slice("enc:v2:".length).split(":");
+      if (rest.length || !payload || !/^[a-f0-9]{24}$/.test(fingerprint ?? "")) {
+        throw new ZcodeProtocolError("credential: invalid enc:v2 format");
+      }
+      if (source !== "os") {
+        throw new ZcodeProtocolError(`credential: enc:v2:${source} is not supported (only enc:v2:os)`);
+      }
+      const key = await this.osMasterKey();
+      if (createHash("sha256").update(key).digest("hex").slice(0, 24) !== fingerprint) {
+        throw new ZcodeProtocolError("credential: keychain master key does not match the stored credential");
+      }
+      return aesGcmDecrypt(payload, key);
+    }
+    if (v.startsWith("enc:v1:")) {
+      const secret =
+        (process.env.ZCODE_CREDENTIAL_SECRET ?? "").trim() ||
+        `zcode-credential-fallback:${platform()}:${homedir()}:${userInfo().username}`;
+      return aesGcmDecrypt(v.slice("enc:v1:".length), createHash("sha256").update(secret).digest());
+    }
+    if (v.startsWith("enc:")) throw new ZcodeProtocolError("credential: unsupported encryption format");
+    return v; // legacy plaintext record
+  }
+
+  private osKeyPromise: Promise<Buffer> | null = null;
+
+  /**
+   * Read zcode's credential master key from the macOS login keychain, once per process.
+   * The item's ACL trusts ZCode.app only, so macOS asks the user to allow `security` to read it;
+   * a denial is not cached, the next request asks again.
+   */
+  private osMasterKey(): Promise<Buffer> {
+    if (this.osKeyPromise) return this.osKeyPromise;
+    if (platform() !== "darwin") {
+      return Promise.reject(new ZcodeProtocolError("credential: enc:v2:os credentials are only supported on macOS"));
+    }
+    const account = createHash("sha256").update(resolve(credentialsPath())).digest("hex");
+    this.logger("reading zcode credential master key from the macOS keychain (a system prompt may appear)");
+    const p = new Promise<Buffer>((ok, fail) => {
+      execFile(
+        "security",
+        ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", account, "-w"],
+        { encoding: "utf8", timeout: KEYCHAIN_TIMEOUT_MS },
+        (err, stdout) => {
+          if (err) {
+            fail(new ZcodeProtocolError(`credential: keychain read failed or was denied (${(err as any).code ?? err.message})`));
+            return;
+          }
+          const encoded = stdout.trim();
+          const key = /^[A-Za-z0-9_-]{43}$/.test(encoded) ? Buffer.from(encoded, "base64url") : null;
+          if (!key || key.length !== 32) fail(new ZcodeProtocolError("credential: keychain master key has an unexpected format"));
+          else ok(key);
+        },
+      );
+    });
+    this.osKeyPromise = p;
+    p.catch(() => {
+      if (this.osKeyPromise === p) this.osKeyPromise = null;
+    });
+    return p;
+  }
+}
+
+/** Decrypt "<iv>.<tag>.<ciphertext>" (base64url parts, aes-256-gcm, 12-byte iv, 16-byte tag). */
+function aesGcmDecrypt(payload: string, key: Buffer): string {
+  const parts = payload.split(".");
+  if (parts.length !== 3 || parts.some((p) => !/^[A-Za-z0-9_-]+$/.test(p))) {
+    throw new ZcodeProtocolError("credential: invalid ciphertext format");
+  }
+  const [iv, tag, ct] = parts.map((p) => Buffer.from(p, "base64url"));
+  if (iv.length !== 12 || tag.length !== 16) throw new ZcodeProtocolError("credential: invalid ciphertext format");
+  try {
     const d = createDecipheriv("aes-256-gcm", key, iv);
     d.setAuthTag(tag);
     return Buffer.concat([d.update(ct), d.final()]).toString("utf8");
+  } catch {
+    throw new ZcodeProtocolError("credential: decryption failed (wrong key or corrupted record)");
   }
 }

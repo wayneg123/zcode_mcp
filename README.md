@@ -5,8 +5,8 @@
 **让 GPT 负责思考,让 zcode 负责写码。**
 Delegate coding to zcode from any MCP client — Codex, Claude Code, Cursor...
 
-[![version](https://img.shields.io/badge/version-0.2.0-blue)]()
-[![zcode](https://img.shields.io/badge/zcode-0.16.9%20%7C%200.17.1%20tested-green)]()
+[![version](https://img.shields.io/badge/version-0.3.0-blue)]()
+[![zcode](https://img.shields.io/badge/zcode-0.16.9%20%7C%200.17.1%20%7C%204.1.2%20tested-green)]()
 [![node](https://img.shields.io/badge/node-%E2%89%A518%20(server)%20%E2%89%A524%20(zcode%200.17%2B)-yellow)]()
 [![platform](https://img.shields.io/badge/platform-macOS-lightgrey)]()
 [![license](https://img.shields.io/badge/license-MIT-black)]()
@@ -43,10 +43,10 @@ zcode 没有官方 `mcp serve`,CLI `-p` 无头模式又无法指定模型;本项
 
 - **真·agent 委派**——不是单轮问答:zcode 在目标目录里自主读改文件、跑命令、跑 git、自验证,返回最终答复 + 会话 id
 - **多轮会话**——`session_id` 续接上一轮,上下文不丢,追问不用重复铺陈
-- **零额外登录**——直接复用 ZCode 桌面版凭据(`~/.zcode/v2/credentials.json`,AES-GCM 加密,运行时解密注入)
+- **零额外登录**——直接复用 ZCode 桌面版凭据(`~/.zcode/v2/credentials.json`);兼容旧版 `enc:v1` 与 4.x 的钥匙串加密 `enc:v2:os`(首次用到时 macOS 会弹窗请求授权),只在模型请求时按需解密
 - **环境自动适配**——自动导出 macOS 系统根证书解决 api.z.ai 新证书链、自动透传系统代理、自动为 zcode 0.17+ 选用 Node ≥ 24 运行时(便携版,不动系统)
 - **Skill 一键部署**——附带 zcode skill(部署/使用/排障指南 + 幂等 setup 脚本)
-- **输入边界校验**——所有 MCP 参数(session_id/cwd/mode/reasoning)在进入协议层前经白名单校验
+- **输入边界校验**——所有 MCP 参数(session_id/cwd/mode/reasoning)在进入协议层前经白名单校验;可选 `ZCODE_MCP_ALLOWED_ROOTS` 把 cwd 限制在指定目录内
 
 ## 🛠️ 工具一览
 
@@ -156,7 +156,9 @@ GPT:   (审查 diff)zcode_run(session_id=sess_d01ae756..., prompt="单测里补�
 | `ZCODE_DEFAULT_CWD` | server 进程 cwd | `zcode_run` 未传 cwd 时的兜底 |
 | `ZCODE_MCP_AUTO_PROXY` | `1` | 自动检测 macOS 系统代理并透传(`0` 关闭) |
 | `ZCODE_MCP_DEBUG` | – | `1` 时 stderr 输出调试日志 |
-| `ZCODE_CREDENTIAL_SECRET` | 机器指纹派生 | 凭据加密密钥(与 zcode 客户端一致,一般无需设) |
+| `ZCODE_MCP_ALLOWED_ROOTS` | 不限 | cwd 白名单,`:` 分隔的绝对路径;设置后 `zcode_run`/`zcode_sessions` 的 cwd 必须位于其中(解析软链后比较) |
+| `ZCODE_MCP_DEFAULT_MODE` | `yolo` | 调用方未传 `mode` 时使用的模式,如 `plan`/`guarded`(调用方显式传入的 mode 不受限) |
+| `ZCODE_CREDENTIAL_SECRET` | 机器指纹派生 | 仅 `enc:v1` 凭据使用的密钥(与 zcode 客户端一致,一般无需设) |
 
 场景化组合(抄走即用):
 
@@ -179,7 +181,8 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 <summary>协议细节(逆向笔记,改动只涉及 <code>src/protocol.ts</code>)</summary>
 
 - **传输**:stdio 行分隔 JSON。注意**不是 JSON-RPC**——带 `jsonrpc` 键会被严格 zod 校验拒绝;事件类型在 `params.type` 顶层
-- **provider 物化**:app-server 不持有账号 provider;由客户端经 `provider/updateAccountConfig` 推送定义(无密钥),并在每次模型请求时响应 `interaction/requestProviderRuntimeHeaders` 注入凭据(运行时解密本地加密 api-key)
+- **provider 物化**:app-server 不持有账号 provider;由客户端经 `provider/updateAccountConfig` 推送定义(无密钥),并在每次模型请求时响应 `interaction/requestProviderRuntimeHeaders` 注入凭据(按需解密本地 api-key)
+- **凭据格式**:`enc:v1:` 的密钥由 `sha256(ZCODE_CREDENTIAL_SECRET 或 "zcode-credential-fallback:<platform>:<home>:<user>")` 得出,本质是混淆,能读到该文件的同用户进程都能解开;zcode 4.x 改为 `enc:v2:os:<指纹>:<iv>.<tag>.<ct>`,AES-256-GCM 主密钥存放在 login 钥匙串(service `ZCode Credential Encryption`,account 为 credentials.json 绝对路径的 sha256)。bridge 通过 `security find-generic-password` 读取,每个 server 进程只读一次,只缓存在内存;无法识别的 `enc:` 格式一律拒绝,绝不把密文当 api-key 转发。`interaction/requestCredentialCipher`(app-server 请求宿主加解密)被拒绝,bridge 从不写入 zcode 的凭据库
 - **会话**:`session/create`(mode/model)→ `session/subscribe` → `session/send`(modelSelection 含必填 reasoningLevel)→ `session/event` 至 `turn.completed/failed` → `session/messages` 取结构化结果
 - **TLS/代理**:Node 内置 CA 缺 api.z.ai 的 Sectigo 新链 → 自动导出 macOS 系统根证书到 `~/.zcode-mcp-system-roots.pem` 经 `NODE_EXTRA_CA_CERTS` 注入;系统代理经 `HTTPS_PROXY` 透传(zcode 原生支持)
 - **运行时**:zcode 0.17+ 的 SQLite 迁移依赖 `node:sqlite isTransaction`(Node ≥ 24)→ 自动选用 `~/.zcode-mcp/runtime/` 便携 Node(官方 tarball 解压即得)/ `ZCODE_NODE_BIN` / 系统 Node≥24,`fork` 的 `execPath` 指定
@@ -196,6 +199,7 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 | `zcode 0.17+ requires Node >= 24` / `sql_failed` | Node < 24 缺 `isTransaction` | 跑 `setup.sh` 装便携 Node 24,或设 `ZCODE_NODE_BIN` |
 | `no models available` | 桌面版从未登录 | 打开 ZCode 桌面版登录一次 |
 | `provider_not_found` | provider 推送未生效 | 重启 server;仍失败设 `ZCODE_PROVIDER` |
+| `provider_not_configured` / `missing an API key` | 钥匙串授权被拒绝或超时(zcode 4.x 凭据) | 重试一次,在 macOS 弹窗里点「允许」;`ZCODE_MCP_DEBUG=1` 可看到 `could not be decrypted` 的具体原因 |
 | `MODEL_TLS_VALIDATION_FAILED` | Node CA 缺新链 | 确认 `~/.zcode-mcp-system-roots.pem` 存在非空 |
 | 连接超时 | Node 不走系统代理 | 自动透传已开启;手动设 `HTTPS_PROXY` |
 | `turn timed out` | 任务超时 | 调大 `timeout_ms` 与客户端超时 |
@@ -214,7 +218,9 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 
 ## ❓ FAQ
 
-**Q: 默认 yolo 安全吗?** 等于把本机代码执行权交给调用方 agent。只注册给信任的客户端;更保守用 `plan`(只读)起步。
+**Q: 默认 yolo 安全吗?** 等于把本机代码执行权交给调用方 agent,而且**绕过调用方自己的权限/沙箱**(例如 Claude Code 对 Bash 的确认与沙箱管不到 zcode 子进程)。调用方一旦被仓库里的内容 prompt-injection,就能借 `zcode_run` 在任意目录执行任意命令。只注册给信任的客户端,并建议设置 `ZCODE_MCP_ALLOWED_ROOTS`,更保守再加 `ZCODE_MCP_DEFAULT_MODE=plan`。
+
+**Q: 钥匙串弹窗点「允许」还是「始终允许」?** 推荐「允许」:每个 server 进程只问一次。「始终允许」会把 `/usr/bin/security` 加进该钥匙串条目的访问控制列表,此后本机任何以你身份运行的进程都能静默读出 zcode 主密钥。
 
 **Q: 能省多少 token?** 编码细节(读文件、跑测试的 IO)全部消耗在 zcode 侧;调用方只花规划与审查。参考:一次典型任务 zcode 侧 in≈70k tokens,调用方仅见数百 token 的答复。
 
@@ -224,20 +230,23 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 
 ## 🔒 安全须知
 
-- `zcode_run` 默认 `yolo` 全自动执行——只给信任的 MCP 客户端
-- app-server 上抛的权限/用户输入交互(`interaction/*`)被自动**拒绝**(无头无法应答),不会挂起
-- 凭据只在本地解密、直传本机 zcode 子进程,不落盘、不出网
+- `zcode_run` 默认 `yolo` 全自动执行,且不受调用方 agent 的权限确认/沙箱约束——只给信任的 MCP 客户端;建议设 `ZCODE_MCP_ALLOWED_ROOTS`(必要时 `ZCODE_MCP_DEFAULT_MODE=plan`)
+- `session_id` 可续接本机**任意** zcode 会话(包括你在桌面版里开的),续接沿用该会话原有的 mode
+- app-server 上抛的权限/用户输入/凭据加解密交互(`interaction/*`)一律自动**拒绝**(无头无法应答),不会挂起
+- 凭据只在本地解密,经 stdin 交给本机 zcode 子进程,再由它发往模型 API;不落盘。zcode 4.x 的主密钥读取需经 macOS 钥匙串授权
+- zcode 子进程(以及它代你执行的 shell 命令)继承 MCP server 的**全部环境变量**;不要在启动 MCP 客户端的环境里放无关的密钥
+- 自动探测到的系统代理会以 `HTTPS_PROXY`/`HTTP_PROXY` 传给子进程,agent 执行的命令同样会走代理(不读取系统的代理例外列表)
 
 ## 🧪 开发
 
 ```bash
 npm run build                      # 编译到 dist/
-npm test                           # 冒烟测试(真实起 server + zcode_check)
+npm test                           # mock app-server 回归测试 + 真实 zcode_check 冒烟(先 build)
 node scripts/e2e.mjs               # 端到端:zcode_run 真实任务 + 追问 + 会话列表
 node scripts/probe.mjs "..."       # 直接驱动 app-server 协议(逆向用)
 ```
 
-已知限制:ZCode Protocol 为内部接口(已验证 0.16.9 / 0.17.1);`build`/`edit` 模式下需确认的操作会被拒绝失败——无头委派建议 `yolo`;切换 zcode 登录账号需重启 server。
+已知限制:ZCode Protocol 为内部接口(已验证 0.16.9 / 0.17.1 / 4.1.2);`enc:v2:env` 凭据(无钥匙串的 headless 部署)暂不支持;`build`/`edit` 模式下需确认的操作会被拒绝失败——无头委派建议 `yolo`;切换 zcode 登录账号需重启 server。
 
 ## License
 

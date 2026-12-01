@@ -138,7 +138,8 @@ export interface TurnResult {
 export interface MessagePart {
   type: string;
   text?: string;
-  tool?: { name?: string; state?: { status?: string; output?: string } };
+  /** zcode >= 4: the tool name as a string; older builds: an object with `name`. */
+  tool?: string | { name?: string; state?: { status?: string; output?: string } };
   cost?: { totalCostUsd?: number };
   tokens?: { input?: number; output?: number };
 }
@@ -407,6 +408,11 @@ export class ZcodeProtocolClient extends EventEmitter {
     return waiter;
   }
 
+  /** Ask the app-server to stop the running turn of a session (best effort). */
+  async stopTurn(sessionId: string, timeoutMs = 5_000): Promise<void> {
+    await this.request("session/stop", { sessionId }, timeoutMs).catch(() => {});
+  }
+
   async readMessages(sessionId: string): Promise<SessionMessage[]> {
     const res = await this.request("session/messages", { sessionId });
     return (res?.messages ?? []) as SessionMessage[];
@@ -490,6 +496,7 @@ export class ZcodeProtocolClient extends EventEmitter {
     if (msg.method === "session/event") {
       const payload = msg.params?.payload ?? {};
       const sid = msg.params?.sessionId ?? payload.sessionId;
+      this.emit("session-event", msg.params ?? {});
       // Event type lives at params.type (top level); payload.type appears on some variants.
       const type = (msg.params?.type ?? payload.type) as string | undefined;
       if (type === "turn.completed" || type === "turn.failed" || type === "turn.ended") {
@@ -556,7 +563,7 @@ export class ZcodeProtocolClient extends EventEmitter {
         const appVersion = execFileSync(
           "plutil",
           ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", infoPlist],
-          { encoding: "utf8" },
+          { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
         ).trim();
         const cpu = arch() === "arm64" ? "aarch64" : arch() === "x64" ? "x86_64" : arch();
         const versionDir = join(homedir(), ".zcode/v2/runtime/provider", `darwin-${cpu}`, appVersion);
@@ -579,7 +586,7 @@ export class ZcodeProtocolClient extends EventEmitter {
           const pem = execFileSync(
             "security",
             ["find-certificate", "-a", "-p", "/System/Library/Keychains/SystemRootCertificates.keychain"],
-            { maxBuffer: 20 * 1024 * 1024 },
+            { maxBuffer: 20 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] },
           );
           if (pem.length > 1000) writeFileSync(pemPath, pem);
         }
@@ -589,7 +596,7 @@ export class ZcodeProtocolClient extends EventEmitter {
     // zcode honors HTTPS_PROXY; node ignores the macOS system proxy, so forward it when set.
     if (!env.HTTPS_PROXY && env.ZCODE_MCP_AUTO_PROXY !== "0") {
       try {
-        const out = execFileSync("scutil", ["--proxy"], { encoding: "utf8" });
+        const out = execFileSync("scutil", ["--proxy"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
         const host = out.match(/HTTPSProxy : (\S+)/)?.[1];
         const port = out.match(/HTTPSPort : (\d+)/)?.[1];
         if (/HTTPSEnable : 1/.test(out) && host && port) {

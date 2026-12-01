@@ -5,6 +5,7 @@
 //   slow               turn completes after 1500ms
 //   headers:<provider> asks the host for provider runtime headers and echoes the answer
 //   mode               replies with the permission mode the session was created with
+//   echo:...           replies with the prompt itself
 //   anything else      turn completes after 100ms
 const out = (o) => process.stdout.write(JSON.stringify(o) + "\n");
 let sessions = 0;
@@ -63,6 +64,9 @@ function handle(m) {
         setTimeout(() => out({ method: "session/event",
           params: { sessionId: "sess_some-other-session", type: "turn.completed", payload: {} } }), 300);
         complete(p.sessionId, 1500);
+      } else if (content.startsWith("echo:")) {
+        replies.set(p.sessionId, content);
+        complete(p.sessionId, 10);
       } else if (content === "mode") {
         replies.set(p.sessionId, String(modes.get(p.sessionId)));
         complete(p.sessionId, 10);
@@ -80,10 +84,12 @@ function handle(m) {
     }
     case "session/messages": {
       const text = replies.get(p.sessionId) ?? "done";
+      // Both tool-part shapes: zcode >= 4 (string) and older builds ({ name }).
+      const toolParts = [{ type: "tool", tool: "Read" }, { type: "tool", tool: { name: "Bash" } }, { type: "tool", tool: "Read" }];
       return out({ id: m.id, result: { messages: [
         // An answer from an earlier turn, finished shortly before this one started.
         { info: { role: "assistant", time: { created: Date.now() - 3_000 } }, parts: [{ type: "text", text: "STALE-PREVIOUS-TURN" }] },
-        { info: { role: "assistant", time: { created: Date.now() } }, parts: [{ type: "text", text }] },
+        { info: { role: "assistant", time: { created: Date.now() } }, parts: [...toolParts, { type: "text", text }] },
       ] } });
     }
     default:

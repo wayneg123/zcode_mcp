@@ -8,17 +8,9 @@
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { existsSync, statSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, isAbsolute, resolve, sep } from "node:path";
 import { z } from "zod";
-import {
-  ZcodeProtocolClient,
-  ZcodeProtocolError,
-  type AvailableModel,
-  type PermissionMode,
-  type SessionMessage,
-} from "./protocol.js";
+import { ZcodeProtocolClient, type PermissionMode } from "./protocol.js";
+import { MODES, VERSION, checkLines, listSessionRows, resolveCwd, runTask, toolCountsLine, type TaskResult } from "./core.js";
 
 const debug = process.env.ZCODE_MCP_DEBUG === "1";
 const log = (msg: string) => {
@@ -27,7 +19,6 @@ const log = (msg: string) => {
 
 let client: ZcodeProtocolClient | null = null;
 let clientReady: Promise<ZcodeProtocolClient> | null = null;
-const cachedModels = new Map<string, AvailableModel[]>(); // cwd -> models
 
 async function getClient(): Promise<ZcodeProtocolClient> {
   if (clientReady) return clientReady;
@@ -50,150 +41,6 @@ async function getClient(): Promise<ZcodeProtocolClient> {
   }
 }
 
-const MODES = ["plan", "build", "edit", "yolo", "guarded", "auto"] as const;
-
-/** Mode used when the caller omits one. ZCODE_MCP_DEFAULT_MODE lets the operator pick a safer default. */
-function defaultMode(): PermissionMode {
-  const m = process.env.ZCODE_MCP_DEFAULT_MODE?.trim();
-  if (!m) return "yolo";
-  if (!(MODES as readonly string[]).includes(m)) {
-    throw new ZcodeProtocolError(`invalid ZCODE_MCP_DEFAULT_MODE: ${m.slice(0, 24)} (want one of ${MODES.join("/")})`);
-  }
-  return m as PermissionMode;
-}
-
-/**
- * Optional workspace allowlist: ZCODE_MCP_ALLOWED_ROOTS is a PATH-style list of directories
- * (":"-separated on macOS). When set, every cwd must be one of them or inside one of them,
- * compared after resolving symlinks. Unset = any existing directory (previous behaviour).
- */
-function allowedRoots(): string[] | null {
-  const raw = process.env.ZCODE_MCP_ALLOWED_ROOTS?.trim();
-  if (!raw) return null;
-  const roots = raw
-    .split(delimiter)
-    .map((r) => r.trim())
-    .filter(Boolean)
-    .map((r) => {
-      if (!isAbsolute(r)) throw new ZcodeProtocolError(`ZCODE_MCP_ALLOWED_ROOTS entries must be absolute: ${r}`);
-      return realpathSync(r);
-    });
-  if (!roots.length) throw new ZcodeProtocolError("ZCODE_MCP_ALLOWED_ROOTS is set but lists no directories");
-  return roots;
-}
-
-/** Validate a workspace directory (MCP params never reach the protocol layer unvalidated). */
-function resolveCwd(input?: string): string {
-  const raw = input?.trim() || process.env.ZCODE_DEFAULT_CWD || process.cwd();
-  const abs = isAbsolute(raw) ? raw : resolve(process.cwd(), raw);
-  if (!existsSync(abs)) throw new ZcodeProtocolError(`cwd is not an existing directory: ${raw}`);
-  const real = realpathSync(abs);
-  if (!statSync(real).isDirectory()) {
-    throw new ZcodeProtocolError(`cwd is not an existing directory: ${raw}`);
-  }
-  const roots = allowedRoots();
-  if (roots && !roots.some((root) => real === root || real.startsWith(root.endsWith(sep) ? root : root + sep))) {
-    throw new ZcodeProtocolError(`cwd is outside ZCODE_MCP_ALLOWED_ROOTS: ${real}`);
-  }
-  return real;
-}
-
-const SESSION_ID_RE = /^sess_[A-Za-z0-9-]{1,128}$/;
-const REASONING_RE = /^[a-z]{1,16}$/;
-
-/** Session ids must match the zcode format before entering the protocol layer. */
-function assertSessionId(id: string): string {
-  if (!SESSION_ID_RE.test(id)) {
-    throw new ZcodeProtocolError(`invalid session_id (want sess_...): ${id.slice(0, 48)}`);
-  }
-  return id;
-}
-
-/**
- * Strip control characters (except tab/newline) and clamp length.
- * Prompts are free text by design; this keeps the protocol stream clean.
- */
-function sanitizeText(input: string, maxLen = 1_000_000): string {
-  let cleaned = "";
-  for (const ch of input) {
-    const cp = ch.codePointAt(0) ?? 0;
-    if (cp < 32 && cp !== 9 && cp !== 10) continue;
-    if (cp === 127) continue;
-    cleaned += ch;
-    if (cleaned.length >= maxLen) break;
-  }
-  return cleaned;
-}
-
-/** Reasoning levels are a fixed vocabulary (low/high/max/...). */
-function assertReasoning(level: string): string {
-  if (!REASONING_RE.test(level)) {
-    throw new ZcodeProtocolError(`invalid reasoning_level: ${level.slice(0, 24)}`);
-  }
-  return level;
-}
-
-function pickModel(models: AvailableModel[], requested?: string): { model: AvailableModel; reasoning?: string } {
-  if (!models.length) {
-    throw new ZcodeProtocolError(
-      "no models available — check that zcode is logged in (open the ZCode desktop app once, or set ZCODE_PROVIDER).",
-    );
-  }
-  const want = (requested?.trim() || process.env.ZCODE_MODEL || "").toLowerCase();
-  let model: AvailableModel | undefined;
-  if (want) {
-    model = models.find(
-      (m) =>
-        m.modelId.toLowerCase() === want ||
-        `${m.providerId}/${m.modelId}`.toLowerCase() === want ||
-        (m.label ?? "").toLowerCase() === want,
-    );
-    if (!model) {
-      throw new ZcodeProtocolError(
-        `model "${requested}" not available. Available: ${models.map((m) => `${m.providerId}/${m.modelId}`).join(", ") || "(none)"}`,
-      );
-    }
-  } else {
-    model = models.find((m) => m.modelId === "GLM-5.3") ?? models[0];
-  }
-  const reasoning = process.env.ZCODE_REASONING?.trim() || model.reasoning?.defaultLevel || "max";
-  return { model, reasoning };
-}
-
-interface RunSummary {
-  text: string;
-  tools: string[];
-  tokens?: { input?: number; output?: number };
-  modelId?: string;
-  providerId?: string;
-}
-
-function summarizeMessages(messages: SessionMessage[]): RunSummary {
-  const tools: string[] = [];
-  let tokens: { input?: number; output?: number } | undefined;
-  let modelId: string | undefined;
-  let providerId: string | undefined;
-  const assistantText: string[] = [];
-  for (const m of messages) {
-    if (m.info.role !== "assistant") continue;
-    modelId = m.info.modelId ?? modelId;
-    providerId = m.info.providerId ?? providerId;
-    for (const part of m.parts ?? []) {
-      if (part.type === "text" && part.text?.trim()) assistantText.push(part.text.trim());
-      if (part.type === "tool" && part.tool?.name) tools.push(part.tool.name);
-      if (part.type === "step-finish" && part.tokens) {
-        tokens = {
-          input: (tokens?.input ?? 0) + (part.tokens.input ?? 0),
-          output: (tokens?.output ?? 0) + (part.tokens.output ?? 0),
-        };
-      }
-    }
-  }
-  const err = messages.find((m) => m.info.role === "assistant" && m.info.error)?.info.error;
-  const text = assistantText.join("\n\n") || (err ? `assistant error: ${err.data?.message ?? err.data?.code}` : "");
-  return { text, tools, tokens, modelId, providerId };
-}
-
 const MAX_OUTPUT_CHARS = 100_000;
 
 function truncate(s: string): string {
@@ -201,8 +48,22 @@ function truncate(s: string): string {
   return `${s.slice(0, MAX_OUTPUT_CHARS)}\n...[truncated ${s.length - MAX_OUTPUT_CHARS} chars]`;
 }
 
+function metaBlock(r: TaskResult): string {
+  const tools = toolCountsLine(r.tools);
+  return [
+    `session_id: ${r.sessionId}`,
+    `model: ${r.modelId} (${r.providerId}), reasoning: ${r.reasoningLevel}`,
+    tools ? `tools_used: ${tools}` : null,
+    r.tokens ? `tokens: in=${r.tokens.input ?? "?"} out=${r.tokens.output ?? "?"}` : null,
+    `duration: ${r.durationS}s`,
+    `cwd: ${r.cwd}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 const server = new McpServer(
-  { name: "zcode-mcp", version: "0.3.0" },
+  { name: "zcode-mcp", version: VERSION },
   {
     instructions:
       "Delegate coding tasks to the zcode agent. The calling model should plan and break down work, then hand each concrete task to zcode_run with the project directory as cwd. Pass back the returned session_id to continue a conversation.",
@@ -243,83 +104,34 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const cwd = resolveCwd(args.cwd);
-      const prompt = sanitizeText(args.prompt);
+      // Validate the workspace before booting anything.
+      resolveCwd(args.cwd);
       const c = await getClient();
-
-      let sessionId: string;
-      let models: AvailableModel[];
-      if (args.session_id) {
-        const resumeId = assertSessionId(args.session_id);
-        log(`resuming session ${resumeId} in ${cwd}`);
-        ({ sessionId } = await c.resumeSession(resumeId, cwd));
-        models = cachedModels.get(cwd) ?? [];
-        if (!models.length) {
-          // First call after a server restart: nothing cached yet, so learn the model list from a
-          // short-lived read-only probe session.
-          const probe = await c.createSession(cwd, "plan");
-          await c.disposeSession(probe.sessionId);
-          models = probe.models;
-          cachedModels.set(cwd, models);
-        }
-      } else {
-        const mode = (args.mode as PermissionMode | undefined) ?? defaultMode();
-        log(`creating ${mode} session in ${cwd}`);
-        const created = await c.createSession(cwd, mode);
-        sessionId = created.sessionId;
-        models = created.models;
-        cachedModels.set(cwd, models);
-      }
-
-      const { model, reasoning } = pickModel(models, args.model);
-      const level = assertReasoning(args.reasoning_level?.trim() || reasoning || "max");
-
-      const started = Date.now();
-      const result = await c.runTurn(sessionId, prompt, model, level, args.timeout_ms ?? 600_000);
-      const durationS = Math.round((Date.now() - started) / 1000);
-
-      const messages = await c.readMessages(sessionId);
-      // Only summarize messages produced by THIS turn (resumed sessions carry full history).
-      // app-server and bridge share one clock, so no slack: a slack window used to pull the
-      // previous turn's final answer into a quick follow-up's result.
-      const summary = summarizeMessages(messages.filter((m) => (m.info.time?.created ?? 0) >= started));
-
-      const toolCounts = new Map<string, number>();
-      for (const t of summary.tools) toolCounts.set(t, (toolCounts.get(t) ?? 0) + 1);
-      const toolLine = [...toolCounts.entries()].map(([n, k]) => `${n}(${k})`).join(", ");
-
-      const meta = [
-        `session_id: ${sessionId}`,
-        summary.modelId ? `model: ${summary.modelId} (${summary.providerId})` : null,
-        toolLine ? `tools_used: ${toolLine}` : null,
-        summary.tokens ? `tokens: in=${summary.tokens.input ?? "?"} out=${summary.tokens.output ?? "?"}` : null,
-        `duration: ${durationS}s`,
-        `cwd: ${cwd}`,
-      ]
-        .filter(Boolean)
-        .join("\n");
-
-      if (!result.ok) {
+      const r = await runTask(c, {
+        prompt: args.prompt,
+        cwd: args.cwd,
+        mode: args.mode as PermissionMode | undefined,
+        model: args.model,
+        reasoningLevel: args.reasoning_level,
+        sessionId: args.session_id,
+        timeoutMs: args.timeout_ms,
+        log,
+      });
+      if (!r.ok) {
         return {
           isError: true,
           content: [
             {
               type: "text" as const,
               text: truncate(
-                `zcode turn FAILED: ${result.error?.code ?? ""} ${result.error?.message ?? "unknown error"}\n\n${summary.text}\n\n---\n${meta}`,
+                `zcode turn FAILED: ${r.error?.code ?? ""} ${r.error?.message ?? "unknown error"}\n\n${r.text}\n\n---\n${metaBlock(r)}`,
               ),
             },
           ],
         };
       }
-
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: truncate(`${summary.text || "(no textual reply)"}\n\n---\n${meta}`),
-          },
-        ],
+        content: [{ type: "text" as const, text: truncate(`${r.text || "(no textual reply)"}\n\n---\n${metaBlock(r)}`) }],
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -338,24 +150,7 @@ server.registerTool(
   },
   async () => {
     try {
-      const c = await getClient();
-      const credDir = `${homedir()}/.zcode/v2/credentials.json`;
-      const hasCred = existsSync(credDir);
-      const preferred = process.env.ZCODE_PROVIDER ?? "account:bigmodel-individual-coding-plan";
-      const cwd = resolveCwd(undefined);
-      const probe = await c.createSession(cwd, "plan");
-      await c.disposeSession(probe.sessionId);
-      const models = probe.models.map((m) => m.modelId);
-      cachedModels.set(cwd, probe.models);
-      const lines = [
-        `binary: ${c.binaryPath}`,
-        `credentials: ${hasCred ? `found (${credDir})` : `MISSING — log in via the ZCode desktop app`}`,
-        `preferred_provider: ${preferred}`,
-        `default_mode: ${defaultMode()}`,
-        `allowed_roots: ${allowedRoots()?.join(", ") ?? "(any directory)"}`,
-        `models: ${models.join(", ") || "(none)"}`,
-        `status: ${models.length ? "ok" : "no models available"}`,
-      ];
+      const { lines } = await checkLines(await getClient());
       return { content: [{ type: "text" as const, text: lines.join("\n") }] };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -375,23 +170,11 @@ server.registerTool(
   },
   async (args) => {
     try {
-      const c = await getClient();
       const cwd = resolveCwd(args.cwd);
-      const sessions = await c.listSessions(cwd);
-      const lines = sessions.map((s: any) => {
-        const id = s.sessionId ?? s.id ?? "?";
-        const title = (s.title ?? "").slice(0, 80);
-        const dir = s.directory ?? s.workspace?.workspacePath ?? "";
-        const updated = s.timeUpdated ?? s.updatedAt ?? s.time_updated ?? "";
-        return `${id} | ${updated} | ${dir} | ${title}`;
-      });
+      const rows = await listSessionRows(await getClient(), cwd);
+      const lines = rows.map((s) => `${s.id} | ${s.updated ?? ""} | ${s.dir} | ${s.title}`);
       return {
-        content: [
-          {
-            type: "text" as const,
-            text: lines.length ? lines.join("\n") : `(no sessions found for ${cwd})`,
-          },
-        ],
+        content: [{ type: "text" as const, text: lines.length ? lines.join("\n") : `(no sessions found for ${cwd})` }],
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

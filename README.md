@@ -5,7 +5,7 @@
 **让 GPT 负责思考,让 zcode 负责写码。**
 Delegate coding to zcode from any MCP client — Codex, Claude Code, Cursor...
 
-[![version](https://img.shields.io/badge/version-0.3.0-blue)]()
+[![version](https://img.shields.io/badge/version-0.4.0-blue)]()
 [![zcode](https://img.shields.io/badge/zcode-0.16.9%20%7C%200.17.1%20%7C%204.1.2%20tested-green)]()
 [![node](https://img.shields.io/badge/node-%E2%89%A518%20(server)%20%E2%89%A524%20(zcode%200.17%2B)-yellow)]()
 [![platform](https://img.shields.io/badge/platform-macOS-lightgrey)]()
@@ -30,6 +30,7 @@ zcode 没有官方 `mcp serve`,CLI `-p` 无头模式又无法指定模型;本项
 - [工具一览](#-工具一览)
 - [快速开始](#-快速开始)
 - [接入配置](#-接入配置)
+- [命令行 zc](#-命令行-zc)
 - [使用示例](#-使用示例)
 - [配置参考](#-配置参考)
 - [工作原理](#-工作原理)
@@ -121,6 +122,27 @@ claude mcp add zcode -- node <repo>/dist/index.js
 ```json
 { "mcpServers": { "zcode": { "command": "node", "args": ["<repo>/dist/index.js"] } } }
 ```
+
+## 💻 命令行 `zc`
+
+不经过 MCP、直接在终端或脚本里调用 zcode。与 MCP server 共用同一套凭据处理、cwd 白名单和环境变量(见「配置参考」)。
+
+```bash
+npm install && npm run build && npm link     # 得到 zc 命令(也可自写包装脚本 exec node <repo>/dist/cli.js)
+
+zc "给 utils.py 补单测并跑 pytest"                     # 在当前目录执行(默认 yolo)
+zc --mode plan -m GLM-5.4 -r max "梳理这个仓库的模块结构"
+git diff | zc --mode plan "review 这个 diff:" -        # "-" 把 stdin 接在提示词后面
+zc -c "再补一个超时分支的测试"                           # 续接本目录最近一次会话
+zc -s sess_xxx "..."                                    # 续接指定会话
+zc --json -q "..." | jq -r .text                        # 机器可读输出
+zc models / zc sessions / zc check
+```
+
+- stdout 只有 zcode 的回答(`--json` 时是一个 JSON 对象);进度(实时显示正在用的工具)、摘要、错误都走 stderr,所以 `zc "..." > answer.md` 可以直接用
+- 退出码:`0` 成功,`1` 任务失败或出错,`2` 用法错误,`130` 被 Ctrl-C 中断(会先让 zcode 停下当前回合再退出)
+- zcode 0.17+ 的子进程需要 Node ≥ 24:当前 node 不够新时,与 server 一样自动改用 `~/.zcode-mcp/runtime/` 或 `ZCODE_NODE_BIN`
+- 完整参数见 `zc --help`
 
 ## 🎯 使用示例
 
@@ -251,7 +273,7 @@ zcode 桌面版本身也是 spawn `zcode app-server` 子进程、经一套内部
 
 ```bash
 npm run build                      # 编译到 dist/
-npm test                           # mock app-server 回归测试 + 真实 zcode_check 冒烟(先 build)
+npm test                           # mock app-server 回归测试(MCP + zc CLI) + 真实 zcode_check 冒烟(先 build)
 ZCODE_MCP_KEYCHAIN_TESTS=1 npm test  # 额外跑钥匙串测试(会在 login 钥匙串里临时增删测试条目)
 node scripts/e2e.mjs               # 端到端:zcode_run 真实任务 + 追问 + 会话列表
 node scripts/probe.mjs "..."       # 直接驱动 app-server 协议(逆向用)
